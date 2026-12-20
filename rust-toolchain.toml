@@ -1,0 +1,5 @@
+[toolchain]
+# gpui-macros 0.3.0 calls str::trim_prefix, which 1.97 still treats as unstable
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
