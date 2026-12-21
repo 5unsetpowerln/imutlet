@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, ClickEvent, Context, Entity, Focusable, Image, ImageFormat, KeyBinding, SharedString, Subscription, Task,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, SharedString, Subscription, Task,
     Window, actions, div, prelude::*, px,
 };
 use imutlet_remote::{Entry, Error, Fs, LocalFs, SshOptions, SshTarget, connect_ssh};
@@ -24,7 +24,12 @@ actions!(workspace, [Save, NewNote]);
 
 /// How long typing must pause before the note is saved.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
-const CONFLICT: &str = "The file changed elsewhere while edited here. Ctrl+S keeps this version; reopening the note takes the other one.";
+/// The name of the primary modifier in messages.
+const PRIMARY: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+
+fn conflict_message() -> String {
+    format!("The file changed elsewhere while edited here. {PRIMARY}+S keeps this version; reopening the note takes the other one.")
+}
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(primary!("s"), Save, None), KeyBinding::new(primary!("n"), NewNote, None)]);
@@ -173,6 +178,10 @@ struct Row {
 }
 
 pub struct Workspace {
+    /// Holds the keyboard while no note is open, so that the workspace's keys work.
+    focus_handle: FocusHandle,
+    /// A note was opened: the editor takes the keyboard at the next render.
+    focus_editor: bool,
     label: String,
     fs: Option<Arc<dyn Fs>>,
     status: Option<String>,
@@ -192,7 +201,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(location: Location, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| Editor::new("", cx));
-        window.focus(&editor.focus_handle(cx), cx);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let subscription = cx.subscribe_in(&editor, window, |this, _, event: &EditorEvent, window, cx| {
             this.on_editor_event(event, window, cx)
         });
@@ -221,6 +231,8 @@ impl Workspace {
         });
 
         Self {
+            focus_handle,
+            focus_editor: false,
             label,
             fs: None,
             status: Some("Opening...".into()),
@@ -315,6 +327,7 @@ impl Workspace {
                         editor.reset(&text, false, cx);
                         editor.version()
                     });
+                    this.focus_editor = true;
                     this.note = Some(OpenNote {
                         path,
                         modified: file.modified,
@@ -371,7 +384,7 @@ impl Workspace {
                 }
                 Err(Error::Conflict { .. }) => {
                     note.conflict = true;
-                    this.status = Some(CONFLICT.into());
+                    this.status = Some(conflict_message());
                 }
                 Err(error) => this.status = Some(format!("Could not save {path}: {error}")),
             }
@@ -524,7 +537,7 @@ impl Workspace {
             }
             if editor_version != note.saved_version {
                 note.conflict = true;
-                this.status = Some(CONFLICT.into());
+                this.status = Some(conflict_message());
             } else {
                 let text = String::from_utf8_lossy(&file.bytes).into_owned();
                 note.modified = file.modified;
@@ -649,14 +662,44 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// The note being edited, or, while there is none, what to do; an editor with no
+    /// note behind it would take typing that is saved nowhere.
+    fn render_body(&self) -> AnyElement {
+        if self.note.is_some() {
+            return self.editor.clone().into_any_element();
+        }
+        let prompt = if self.fs.is_none() {
+            "Opening...".to_string()
+        } else {
+            format!("Open a note from the sidebar, or press {PRIMARY}+N to create one.")
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.))
+            .text_color(color(theme::MUTED))
+            .child(prompt)
+            .into_any_element()
+    }
+}
+
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_editor && self.note.is_some() {
+            self.focus_editor = false;
+            let editor = self.editor.focus_handle(cx);
+            cx.defer_in(window, move |_, window, cx| window.focus(&editor, cx));
+        }
         let unsaved = self
             .note
             .as_ref()
             .is_some_and(|note| note.saving || self.editor.read(cx).version() != note.saved_version);
         let title = self.note.as_ref().map_or(String::new(), |note| note.path.clone());
         div()
+            .track_focus(&self.focus_handle)
             .size_full()
             .flex()
             .flex_row()
@@ -692,7 +735,7 @@ impl Render for Workspace {
                             )
                             .children(self.status.clone().map(|status| div().text_color(color(theme::ERROR)).child(status))),
                     )
-                    .child(div().flex_1().overflow_hidden().child(self.editor.clone())),
+                    .child(div().flex_1().overflow_hidden().child(self.render_body())),
             )
     }
 }
