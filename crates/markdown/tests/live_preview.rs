@@ -1,5 +1,5 @@
 use imutlet_markdown::{
-    Alignment, Analysis, BULLET, CalloutKind, CalloutLine, DisplayLine, LineKind, Style, TASK_DONE, TASK_OPEN, analyze,
+    Alignment, Analysis, BULLET, ImageSize, CalloutKind, CalloutLine, DisplayLine, LineKind, Style, TASK_DONE, TASK_OPEN, analyze,
     display_line,
 };
 
@@ -213,4 +213,13 @@ fn footnotes_show_as_numbers_that_link_both_ways() {
     assert_eq!(definition.text, "1. The source.");
     assert_eq!(styled(&definition, Style::LINK), vec!["1"]);
     assert_eq!(analysis.lines[2].links[0].target, "[^1]:");
+}
+
+#[test]
+fn embeds_can_ask_for_an_image_size() {
+    let size = |text: &str| analyze(text).lines[0].images[0].size;
+    assert_eq!(size("![[a.png|200]]"), Some(ImageSize { width: 200, height: None }));
+    assert_eq!(size("![x|100x50](a.png)"), Some(ImageSize { width: 100, height: Some(50) }));
+    assert_eq!(size("![[a.png]]"), None);
+    assert_eq!(size("![a photo](a.png)"), None);
 }

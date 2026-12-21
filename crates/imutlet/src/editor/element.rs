@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use gpui::{App, Bounds, ContentMask, Context, Corners, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Image, InspectorElementId, LayoutId, PathBuilder, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style as LayoutStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size};
 use imutlet_highlight::Token;
-use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, LineInfo, LineKind, PropertyRow, Style, TASK_OPEN, display_line};
+use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, ImageSize, LineInfo, LineKind, PropertyRow, Style, TASK_OPEN, display_line};
 
 use super::embed::{EmbedLayout, layout_embed};
 use super::table::{TableRow, callout_color};
@@ -416,11 +416,11 @@ impl Editor {
             }
         }
         let column = f32::from(text_width - style.indent);
-        let states: Vec<&ImageState> = info
+        let states: Vec<(&ImageState, Option<ImageSize>)> = info
             .images
             .iter()
-            .filter_map(|image| self.images.get(&image.source))
-            .filter(|state| !matches!(state, ImageState::Loading))
+            .filter_map(|image| Some((self.images.get(&image.source)?, image.size)))
+            .filter(|(state, _)| !matches!(state, ImageState::Loading))
             .collect();
         // A line that is only an embed (its syntax hidden) shows the image in its place.
         let mut y = if !active && !states.is_empty() && line.display.text.trim().is_empty() {
@@ -428,10 +428,17 @@ impl Editor {
         } else {
             line.bottom
         };
-        for state in states {
+        for (state, wanted) in states {
             match state {
                 ImageState::Ready { image, width, height } => {
-                    let scale = (column / width).min(MAX_IMAGE_HEIGHT / height).min(1.);
+                    // A size the embed asks for wins over the image's own, within the column.
+                    let (width, height) = match wanted {
+                        Some(ImageSize { width: wide, height: Some(high) }) => (wide as f32, high as f32),
+                        Some(ImageSize { width: wide, height: None }) => (wide as f32, height * wide as f32 / width),
+                        None => (*width, *height),
+                    };
+                    let cap = if wanted.is_some() { f32::MAX } else { MAX_IMAGE_HEIGHT / height };
+                    let scale = (column / width).min(cap).min(1.);
                     let size = size(px(width * scale), px(height * scale));
                     let origin = point(text_origin.x, y + px(IMAGE_GAP / 2.));
                     line.images.push((Bounds::new(origin, size), image.clone()));

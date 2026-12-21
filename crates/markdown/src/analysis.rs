@@ -69,6 +69,26 @@ pub struct ImageRef {
     pub range: Range<usize>,
     /// `![[file.png]]` rather than `![alt](file.png)`.
     pub wiki: bool,
+    /// The size written after `|`: `![[file.png|200]]`, `![alt|200x100](file.png)`.
+    pub size: Option<ImageSize>,
+}
+
+/// An image's size as an embed asks for it, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageSize {
+    pub width: u32,
+    pub height: Option<u32>,
+}
+
+/// The size at the end of an embed's text: "200", "200x100", or "alt|200".
+fn image_size(text: &str) -> Option<ImageSize> {
+    let last = text.rsplit('|').next()?.trim();
+    let (width, height) = match last.split_once('x') {
+        Some((width, height)) => (width, Some(height.parse::<u32>().ok()?)),
+        None => (last, None),
+    };
+    let width = width.parse::<u32>().ok().filter(|width| *width > 0)?;
+    Some(ImageSize { width, height: height.filter(|height| *height > 0) })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -485,7 +505,8 @@ impl Analyzer<'_> {
                 let row = self.row(range.start);
                 let start = self.line_starts[row];
                 let end = range.end.min(self.line_range(row).end);
-                self.lines[row].images.push(ImageRef { source, range: range.start - start..end - start, wiki });
+                let size = open.inner.as_ref().and_then(|inner| image_size(&self.text[inner.clone()]));
+                self.lines[row].images.push(ImageRef { source, range: range.start - start..end - start, wiki, size });
             }
             return;
         };
