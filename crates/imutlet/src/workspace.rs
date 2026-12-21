@@ -25,12 +25,14 @@ use crate::ui::{TextInput, TextInputEvent};
 mod cache;
 mod files;
 mod links;
+mod panels;
 mod picker;
 mod search;
 mod tabs;
 
 use cache::NoteCache;
 use files::{DragPreview, DraggedEntry, FileAction, Overlay};
+use panels::{Backlinks, Panel};
 use search::NoteMatch;
 use tabs::{OpenIn, Pane};
 
@@ -50,7 +52,12 @@ actions!(
         SplitRight,
         QuickSwitcher,
         CommandPalette,
-        SearchVault
+        SearchVault,
+        ToggleRightSidebar,
+        ShowBacklinks,
+        ShowOutgoingLinks,
+        ShowOutline,
+        ShowTags
     ]
 );
 
@@ -275,6 +282,10 @@ pub struct Workspace {
     search_input: Entity<TextInput>,
     search_results: Vec<NoteMatch>,
     search_task: Option<Task<()>>,
+    /// Whether the right sidebar shows, and which of its panels.
+    right_sidebar: bool,
+    panel: Panel,
+    backlinks: Option<std::rc::Rc<Backlinks>>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -343,6 +354,9 @@ impl Workspace {
             search_input,
             search_results: Vec::new(),
             search_task: None,
+            right_sidebar: true,
+            panel: Panel::Backlinks,
+            backlinks: None,
             _tasks: vec![connected],
             _subscriptions: vec![search_subscription],
         };
@@ -709,6 +723,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, _: &DeleteNote, window, cx| this.delete_active_note(window, cx)))
             .on_action(cx.listener(|this, _: &SearchVault, window, cx| this.focus_search(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleRightSidebar, _, cx| {
+                this.right_sidebar = !this.right_sidebar;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowBacklinks, _, cx| this.show_panel(Panel::Backlinks, cx)))
+            .on_action(cx.listener(|this, _: &ShowOutgoingLinks, _, cx| this.show_panel(Panel::Links, cx)))
+            .on_action(cx.listener(|this, _: &ShowOutline, _, cx| this.show_panel(Panel::Outline, cx)))
+            .on_action(cx.listener(|this, _: &ShowTags, _, cx| this.show_panel(Panel::Tags, cx)))
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -720,6 +742,7 @@ impl Render for Workspace {
                     .child(self.render_panes(cx))
                     .child(self.render_status_bar(cx)),
             )
+            .when(self.right_sidebar, |this| this.child(self.render_panels(cx)))
             .children(self.render_overlay(cx))
     }
 }

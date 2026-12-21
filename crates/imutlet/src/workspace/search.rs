@@ -107,7 +107,7 @@ fn fold(text: &str) -> (String, Vec<usize>) {
 }
 
 /// A line of a note around its matches, cut to a readable length.
-fn line_match(text: &str, line: Range<usize>, matches: &[Range<usize>]) -> LineMatch {
+pub(super) fn line_match(text: &str, line: Range<usize>, matches: &[Range<usize>]) -> LineMatch {
     let first = matches[0].start;
     let mut start = first.saturating_sub(LINE_CONTEXT).max(line.start);
     while !text.is_char_boundary(start) {
@@ -134,10 +134,28 @@ fn search_note(path: &str, text: &str, tags: &[String], terms: &[Term]) -> Optio
         let keep = match term {
             Term::Path(value) => folded_path.contains(value.as_str()),
             Term::File(value) => name.contains(value.as_str()),
-            Term::Tag(value) => tags.iter().any(|tag| {
-                let tag = tag.to_lowercase();
-                tag == *value || tag.starts_with(&format!("{value}/"))
-            }),
+            Term::Tag(value) => {
+                let tagged = tags.iter().any(|tag| {
+                    let tag = tag.to_lowercase();
+                    tag == *value || tag.starts_with(&format!("{value}/"))
+                });
+                if tagged {
+                    // Show where the text holds the tag, or a tag nested under it.
+                    let written = format!("#{value}");
+                    matches.extend(
+                        folded
+                            .match_indices(written.as_str())
+                            .filter(|(at, _)| {
+                                let next = folded[at + written.len()..].chars().next();
+                                let before = folded[..*at].chars().next_back();
+                                before.is_none_or(char::is_whitespace)
+                                    && next.is_none_or(|c| c == '/' || !(c.is_alphanumeric() || matches!(c, '_' | '-')))
+                            })
+                            .map(|(at, part)| map[at]..map[at + part.len()]),
+                    );
+                }
+                tagged
+            }
             Term::Not(value) => !folded.contains(value.as_str()),
             Term::Text(value) => {
                 let found: Vec<Range<usize>> =
@@ -328,6 +346,10 @@ mod tests {
         assert_eq!(paths(&search(&notes(), "file:plan")), vec!["projects/Plan.md"]);
         assert_eq!(paths(&search(&notes(), "tag:work")), vec!["daily/2026-12-21.md", "projects/Plan.md"]);
         assert_eq!(paths(&search(&notes(), "tag:#work/meeting")), vec!["daily/2026-12-21.md"]);
+        let found = search(&notes(), "tag:work");
+        let line = &found[0].lines[0];
+        assert_eq!(&line.text[line.ranges[0].clone()], "#work");
+        assert_eq!(found[1].lines.len(), 0);
     }
 
     #[test]

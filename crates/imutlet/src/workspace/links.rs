@@ -48,7 +48,7 @@ impl Relink {
 }
 
 /// A target as a file name: a note named without its extension gets ".md".
-fn with_extension(target: &str) -> String {
+pub(super) fn with_extension(target: &str) -> String {
     let name = target.rsplit('/').next().unwrap_or(target);
     if name.contains('.') { target.to_string() } else { format!("{target}.md") }
 }

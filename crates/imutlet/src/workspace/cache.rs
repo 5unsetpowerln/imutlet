@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::Context;
-use imutlet_markdown::tags;
+use imutlet_markdown::{LinkSpan, links, tags};
 use imutlet_remote::{Error, FileData, Fs};
 
 use super::Workspace;
@@ -18,6 +18,7 @@ pub(super) struct CachedNote {
     pub text: Arc<str>,
     pub modified: i64,
     pub tags: Arc<Vec<String>>,
+    pub links: Arc<Vec<LinkSpan>>,
 }
 
 #[derive(Default)]
@@ -30,7 +31,7 @@ pub(super) struct NoteCache {
 
 impl NoteCache {
     pub fn put(&mut self, path: String, text: &str, modified: i64) {
-        let note = CachedNote { text: Arc::from(text), modified, tags: Arc::new(tags(text)) };
+        let note = CachedNote { text: Arc::from(text), modified, tags: Arc::new(tags(text)), links: Arc::new(links(text)) };
         self.notes.insert(path, note);
         self.version += 1;
     }
