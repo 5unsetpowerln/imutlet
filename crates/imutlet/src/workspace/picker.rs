@@ -51,7 +51,7 @@ pub(super) struct Picker {
 }
 
 /// The commands of the palette, by name.
-fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
+pub(super) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
     vec![
         ("Create new note", Box::new(NewNote)),
         ("Rename note", Box::new(RenameNote)),

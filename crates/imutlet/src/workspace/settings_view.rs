@@ -14,6 +14,8 @@ pub(super) struct SettingsDialog {
     daily_format: Entity<TextInput>,
     daily_template: Entity<TextInput>,
     template_folder: Entity<TextInput>,
+    /// The page listing the hotkeys, while it is open.
+    pub hotkeys: Option<super::hotkeys::HotkeysPage>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -44,6 +46,7 @@ impl Workspace {
             daily_format,
             daily_template,
             template_folder,
+            hotkeys: None,
             _subscriptions: subscriptions,
         }));
         cx.notify();
@@ -80,6 +83,9 @@ impl Workspace {
     }
 
     pub(super) fn render_settings(&self, dialog: &SettingsDialog, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(page) = &dialog.hotkeys {
+            return modal(self.render_hotkeys(page, cx), cx).into_any_element();
+        }
         let heading = |text: &'static str| div().pt(px(10.)).pb(px(4.)).text_size(px(12.)).text_color(color(theme::MUTED)).child(text);
         let row = |label: &'static str, control: AnyElement| {
             div()
@@ -140,6 +146,13 @@ impl Workspace {
             .child(heading("Appearance (this computer)"))
             .child(row("Theme", theme_control))
             .child(row("Font size", size_control))
+            .child(heading("Keys (this computer)"))
+            .child(row(
+                "Hotkeys",
+                choice("open-hotkeys", "Edit...", false)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_hotkeys(window, cx)))
+                    .into_any_element(),
+            ))
             .child(heading("Daily notes (this vault)"))
             .child(row("Folder", input(&dialog.daily_folder)))
             .child(row("Date format", input(&dialog.daily_format)))

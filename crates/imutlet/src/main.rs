@@ -94,6 +94,17 @@ pub fn open_vault(location: Location, initial: Option<String>, cx: &mut App) {
     .detach_and_log_err(cx);
 }
 
+/// Binds every key: the defaults, then the hotkeys set in the settings over them.
+/// Called again whenever those hotkeys change.
+pub fn bind_all_keys(cx: &mut App) {
+    cx.clear_key_bindings();
+    editor::bind_keys(cx);
+    ui::text_input::bind_keys(cx);
+    workspace::bind_keys(cx);
+    cx.bind_keys([KeyBinding::new(primary!("q"), Quit, None)]);
+    workspace::apply_hotkeys(&settings::AppSettings::load().hotkeys, cx);
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(args) => args,
@@ -115,10 +126,7 @@ fn main() {
     let Args { location, initial, .. } = args;
     settings::AppSettings::load().apply();
     gpui_platform::application().run(move |cx: &mut App| {
-        editor::bind_keys(cx);
-        ui::text_input::bind_keys(cx);
-        workspace::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new(primary!("q"), Quit, None)]);
+        bind_all_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         open_vault(location, initial, cx);
         cx.activate(true);

@@ -22,12 +22,14 @@ use crate::theme::{self, color};
 use crate::ui::text_input::{Cancel, Confirm};
 use crate::ui::{TextInput, TextInputEvent};
 
+pub use hotkeys::apply_hotkeys;
 mod bookmarks;
 mod cache;
 mod daily;
 mod files;
 mod find;
 mod graph;
+mod hotkeys;
 mod links;
 mod panels;
 mod picker;

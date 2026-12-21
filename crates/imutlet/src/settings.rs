@@ -15,6 +15,9 @@ pub struct AppSettings {
     pub font_size: f32,
     /// Vaults opened lately, the latest first.
     pub recent_vaults: Vec<RecentVault>,
+    /// Keys set for commands, by the command's action name, over the defaults. An
+    /// empty one leaves the command without keys.
+    pub hotkeys: std::collections::BTreeMap<String, String>,
 }
 
 /// A vault as it can be opened again: a folder's absolute path or an ssh:// URL,
@@ -31,7 +34,7 @@ const RECENT_VAULTS: usize = 20;
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { light: false, font_size: DEFAULT_FONT_SIZE, recent_vaults: Vec::new() }
+        AppSettings { light: false, font_size: DEFAULT_FONT_SIZE, recent_vaults: Vec::new(), hotkeys: Default::default() }
     }
 }
 
