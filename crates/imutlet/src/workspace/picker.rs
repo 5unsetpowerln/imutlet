@@ -14,7 +14,7 @@ use super::{
     BookmarkNote, CloseTab, DeleteNote, OpenGraph, OpenSettings, OpenVault, ShowLocalGraph, ShowBookmarks, ToggleReadingView, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
     Save, SplitRight, Workspace, join,
 };
-use crate::editor::{Redo, ToggleBold, ToggleItalic, Undo};
+use crate::editor::{InsertLink, MoveLineDown, MoveLineUp, Redo, ToggleBold, ToggleCheckbox, ToggleCode, ToggleComment, ToggleHighlight, ToggleItalic, ToggleStrikethrough, Undo};
 use crate::theme::{self, color, color_alpha};
 use crate::ui::fuzzy::fuzzy_match;
 use crate::ui::{TextInput, TextInputEvent};
@@ -84,6 +84,14 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Show tags", Box::new(ShowTags)),
         ("Toggle bold", Box::new(ToggleBold)),
         ("Toggle italic", Box::new(ToggleItalic)),
+        ("Toggle highlight", Box::new(ToggleHighlight)),
+        ("Toggle strikethrough", Box::new(ToggleStrikethrough)),
+        ("Toggle inline code", Box::new(ToggleCode)),
+        ("Toggle comment", Box::new(ToggleComment)),
+        ("Toggle checkbox status", Box::new(ToggleCheckbox)),
+        ("Insert Markdown link", Box::new(InsertLink)),
+        ("Move line up", Box::new(MoveLineUp)),
+        ("Move line down", Box::new(MoveLineDown)),
         ("Undo", Box::new(Undo)),
         ("Redo", Box::new(Redo)),
         ("Quit", Box::new(crate::Quit)),

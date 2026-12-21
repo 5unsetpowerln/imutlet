@@ -1,6 +1,7 @@
 //! The note editor: live preview of markdown, where the lines holding the cursor or
 //! the selection show their source and every other line is rendered.
 
+mod commands;
 mod element;
 mod embed;
 mod suggest;
@@ -65,6 +66,14 @@ actions!(
         Paste,
         ToggleBold,
         ToggleItalic,
+        ToggleHighlight,
+        ToggleStrikethrough,
+        ToggleCode,
+        ToggleComment,
+        ToggleCheckbox,
+        InsertLink,
+        MoveLineUp,
+        MoveLineDown,
     ]
 );
 
@@ -148,6 +157,15 @@ pub fn bind_keys(cx: &mut App) {
         ]);
     }
     cx.bind_keys(bindings);
+    cx.bind_keys([
+        KeyBinding::new(primary!("k"), InsertLink, context),
+        KeyBinding::new(primary!("l"), ToggleCheckbox, context),
+        KeyBinding::new(primary!("/"), ToggleComment, context),
+        KeyBinding::new("alt-up", MoveLineUp, context),
+        KeyBinding::new("alt-down", MoveLineDown, context),
+        KeyBinding::new(primary!("]"), Indent, context),
+        KeyBinding::new(primary!("["), Outdent, context),
+    ]);
     let reading = Some(READING_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("up", MoveUp, reading),
@@ -737,6 +755,30 @@ impl Render for Editor {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(|this, _: &ToggleBold, window, cx| this.wrap_selection("**", window, cx)))
             .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| this.wrap_selection("*", window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleHighlight, window, cx| {
+                this.run_command(|text, selection| Some(commands::toggle_marker(text, selection, "==")), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| {
+                this.run_command(|text, selection| Some(commands::toggle_marker(text, selection, "~~")), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCode, window, cx| {
+                this.run_command(|text, selection| Some(commands::toggle_marker(text, selection, "`")), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| {
+                this.run_command(|text, selection| Some(commands::toggle_comment(text, selection)), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCheckbox, window, cx| {
+                this.run_command(|text, selection| Some(commands::toggle_checkbox(text, selection)), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &InsertLink, window, cx| {
+                this.run_command(|text, selection| Some(commands::insert_link(text, selection)), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
+                this.run_command(|text, selection| commands::move_lines(text, selection, true), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
+                this.run_command(|text, selection| commands::move_lines(text, selection, false), window, cx)
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
