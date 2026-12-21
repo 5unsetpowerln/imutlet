@@ -1,0 +1,301 @@
+//! Pickers over the window: the quick switcher, which finds a note by its name or
+//! folder, and the command palette, which runs a command by its name.
+
+use std::ops::Range;
+
+use gpui::{
+    Action, ClickEvent, Context, Entity, Focusable, FontWeight, HighlightStyle, MouseButton, StyledText, Subscription, Window, deferred,
+    div, prelude::*, px,
+};
+
+use super::files::{FileAction, Overlay, file_name};
+use super::tabs::OpenIn;
+use super::{
+    CloseTab, DeleteNote, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
+    Save, SplitRight, Workspace, join,
+};
+use crate::editor::{Redo, ToggleBold, ToggleItalic, Undo};
+use crate::theme::{self, color, color_alpha};
+use crate::ui::fuzzy::fuzzy_match;
+use crate::ui::{TextInput, TextInputEvent};
+
+/// How many rows a picker shows at once.
+const ROWS: usize = 12;
+
+pub(super) struct PickerItem {
+    label: String,
+    detail: String,
+    hint: String,
+}
+
+pub(super) enum PickerTarget {
+    /// Vault paths of notes, in the order of the items.
+    Notes(Vec<String>),
+    Commands(Vec<Box<dyn Action>>),
+}
+
+pub(super) struct Picker {
+    input: Entity<TextInput>,
+    items: Vec<PickerItem>,
+    target: PickerTarget,
+    /// The items that match the query, best first, with the label's matched bytes.
+    matches: Vec<(usize, Vec<usize>)>,
+    selected: usize,
+    _subscription: Subscription,
+}
+
+/// The commands of the palette, by name.
+fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("Create new note", Box::new(NewNote)),
+        ("Rename note", Box::new(RenameNote)),
+        ("Delete note", Box::new(DeleteNote)),
+        ("Save note", Box::new(Save)),
+        ("Open quick switcher", Box::new(QuickSwitcher)),
+        ("New tab", Box::new(NewTab)),
+        ("Close tab", Box::new(CloseTab)),
+        ("Go to next tab", Box::new(NextTab)),
+        ("Go to previous tab", Box::new(PreviousTab)),
+        ("Navigate back", Box::new(GoBack)),
+        ("Navigate forward", Box::new(GoForward)),
+        ("Split right", Box::new(SplitRight)),
+        ("Toggle bold", Box::new(ToggleBold)),
+        ("Toggle italic", Box::new(ToggleItalic)),
+        ("Undo", Box::new(Undo)),
+        ("Redo", Box::new(Redo)),
+        ("Quit", Box::new(crate::Quit)),
+    ]
+}
+
+impl Workspace {
+    fn open_picker(&mut self, placeholder: &str, items: Vec<PickerItem>, target: PickerTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextInput::new(placeholder.to_string(), cx));
+        let subscription = cx.subscribe_in(&input, window, |this, _, event: &TextInputEvent, window, cx| match event {
+            TextInputEvent::Changed => this.filter_picker(cx),
+            TextInputEvent::Up => this.move_picker(-1, cx),
+            TextInputEvent::Down => this.move_picker(1, cx),
+            TextInputEvent::Confirm { secondary, shift } => this.confirm_picker(None, *secondary, *shift, window, cx),
+            TextInputEvent::Cancel => this.close_overlay(window, cx),
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        let matches = (0..items.len()).map(|index| (index, Vec::new())).collect();
+        self.overlay = Some(Overlay::Picker(Picker { input, items, target, matches, selected: 0, _subscription: subscription }));
+        cx.notify();
+    }
+
+    /// The quick switcher: the notes opened lately first, then the rest by path.
+    pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fs.is_none() {
+            return;
+        }
+        let mut notes: Vec<String> = self.index.values().flatten().filter(|path| path.ends_with(".md")).cloned().collect();
+        notes.sort_by_key(|path| (self.recent.iter().position(|recent| recent == path).unwrap_or(usize::MAX), path.to_lowercase()));
+        let items = notes
+            .iter()
+            .map(|path| {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let folder = super::parent(path);
+                PickerItem { label: name.trim_end_matches(".md").to_string(), detail: folder.to_string(), hint: String::new() }
+            })
+            .collect();
+        self.open_picker("Find or create a note...", items, PickerTarget::Notes(notes), window, cx);
+    }
+
+    pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (names, actions): (Vec<_>, Vec<_>) = commands().into_iter().unzip();
+        let items = names
+            .iter()
+            .zip(&actions)
+            .map(|(name, action)| {
+                let hint = window
+                    .highest_precedence_binding_for_action(action.as_ref())
+                    .map(|binding| {
+                        let os = cx.platform_info().os;
+                        binding.keystrokes().iter().map(|keystroke| keystroke.display(os).to_string()).collect::<Vec<_>>().join(" ")
+                    })
+                    .unwrap_or_default();
+                PickerItem { label: name.to_string(), detail: String::new(), hint }
+            })
+            .collect();
+        self.open_picker("Type a command...", items, PickerTarget::Commands(actions), window, cx);
+    }
+
+    fn filter_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(Overlay::Picker(picker)) = &mut self.overlay else {
+            return;
+        };
+        let query = picker.input.read(cx).text().to_string();
+        let mut scored: Vec<(i64, usize, Vec<usize>)> = picker
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let by_name = fuzzy_match(&query, &item.label).map(|(score, positions)| (score + 20, positions));
+                let full = join(&item.detail, &item.label);
+                let by_path = fuzzy_match(&query, &full).map(|(score, _)| (score, Vec::new()));
+                let (score, positions) = match (by_name, by_path) {
+                    (Some(name), Some(path)) => if name.0 >= path.0 { name } else { path },
+                    (name, path) => name.or(path)?,
+                };
+                Some((score, index, positions))
+            })
+            .collect();
+        // Ties keep the base order (lately opened notes first).
+        scored.sort_by_key(|(score, index, _)| (-score, *index));
+        picker.matches = scored.into_iter().map(|(_, index, positions)| (index, positions)).collect();
+        picker.selected = 0;
+        cx.notify();
+    }
+
+    fn move_picker(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(Overlay::Picker(picker)) = &mut self.overlay
+            && !picker.matches.is_empty()
+        {
+            let count = picker.matches.len() as isize;
+            picker.selected = (picker.selected as isize + step).rem_euclid(count) as usize;
+            cx.notify();
+        }
+    }
+
+    /// Acts on the selected item (or `chosen`, when clicked). In the quick switcher,
+    /// `secondary` opens the note in a new tab, and `shift`, or a query nothing
+    /// matches, creates a note named by the query.
+    fn confirm_picker(&mut self, chosen: Option<usize>, secondary: bool, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Picker(picker)) = self.overlay.take() else {
+            return;
+        };
+        let query = picker.input.read(cx).text().trim().to_string();
+        let selected = chosen.or_else(|| picker.matches.get(picker.selected).map(|(index, _)| *index));
+        self.restore_focus(window, cx);
+        cx.notify();
+        match picker.target {
+            PickerTarget::Notes(notes) => {
+                if (shift || selected.is_none()) && !query.is_empty() {
+                    match file_name(&query, true) {
+                        Ok(name) => self.create_note(join("", &name), cx),
+                        Err(error) => self.status = Some(error),
+                    }
+                } else if let Some(index) = selected {
+                    let open_in = if secondary { OpenIn::NewTab } else { OpenIn::Current };
+                    self.open(notes[index].clone(), open_in, window, cx);
+                }
+            }
+            PickerTarget::Commands(actions) => {
+                if let Some(index) = selected {
+                    window.dispatch_action(actions[index].boxed_clone(), cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn delete_active_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(note) = self.active_note() {
+            let path = note.path.clone();
+            self.start(FileAction::Delete { path, is_dir: false }, window, cx);
+        }
+    }
+
+    pub(super) fn render_picker(&self, picker: &Picker, cx: &mut Context<Self>) -> impl IntoElement {
+        let first = picker.selected.saturating_sub(ROWS - 1);
+        let rows: Vec<_> = picker
+            .matches
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(ROWS)
+            .map(|(row, (index, positions))| {
+                let item = &picker.items[*index];
+                let selected = row == picker.selected;
+                let highlight = HighlightStyle { color: Some(color(theme::LINK)), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+                let highlights: Vec<(Range<usize>, HighlightStyle)> = positions
+                    .iter()
+                    .map(|&offset| {
+                        let length = item.label[offset..].chars().next().map_or(1, char::len_utf8);
+                        (offset..offset + length, highlight)
+                    })
+                    .collect();
+                let index = *index;
+                div()
+                    .id(("picker-row", row))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(selected, |style| style.bg(color(theme::BORDER)))
+                    .hover(|style| style.bg(color(theme::SURFACE)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(14.))
+                            .text_color(color(theme::TEXT))
+                            .child(StyledText::new(item.label.clone()).with_highlights(highlights)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .text_color(color(theme::MUTED))
+                            .child(item.detail.clone()),
+                    )
+                    .child(div().flex_none().text_size(px(12.)).text_color(color(theme::MUTED)).child(item.hint.clone()))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        let secondary = event.modifiers().secondary(cx);
+                        this.confirm_picker(Some(index), secondary, false, window, cx)
+                    }))
+            })
+            .collect();
+        let query_empty = picker.input.read(cx).text().trim().is_empty();
+        let footer = match (&picker.target, picker.matches.is_empty() && !query_empty) {
+            (PickerTarget::Notes(_), true) => "Enter to create this note".to_string(),
+            (PickerTarget::Notes(_), false) => {
+                let primary = super::PRIMARY;
+                format!("Enter to open, {primary}+Enter in a new tab, Shift+Enter to create, Esc to close")
+            }
+            (PickerTarget::Commands(_), _) => "Enter to run, Esc to close".to_string(),
+        };
+        deferred(
+            div()
+                .id("picker-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(80.))
+                .bg(color_alpha(0x00000088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_overlay(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("picker")
+                        .w(px(600.))
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .bg(color(theme::BACKGROUND))
+                        .border_1()
+                        .border_color(color(theme::BORDER))
+                        .rounded(px(8.))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(picker.input.clone())
+                        .child(div().flex().flex_col().children(rows))
+                        .child(div().px(px(4.)).text_size(px(12.)).text_color(color(theme::MUTED)).child(footer)),
+                ),
+        )
+        .with_priority(2)
+    }
+}

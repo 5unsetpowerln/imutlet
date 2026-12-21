@@ -23,6 +23,7 @@ use crate::ui::text_input::{Cancel, Confirm};
 
 mod files;
 mod links;
+mod picker;
 mod tabs;
 
 use files::{DragPreview, DraggedEntry, FileAction, Overlay};
@@ -30,7 +31,21 @@ use tabs::{OpenIn, Pane};
 
 actions!(
     workspace,
-    [Save, NewNote, RenameNote, NewTab, CloseTab, NextTab, PreviousTab, GoBack, GoForward, SplitRight]
+    [
+        Save,
+        NewNote,
+        RenameNote,
+        DeleteNote,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        GoBack,
+        GoForward,
+        SplitRight,
+        QuickSwitcher,
+        CommandPalette
+    ]
 );
 
 /// Where deleted files go: a trash folder inside the vault.
@@ -51,6 +66,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("n"), NewNote, None),
         KeyBinding::new("f2", RenameNote, None),
         KeyBinding::new(primary!("t"), NewTab, None),
+        KeyBinding::new(primary!("o"), QuickSwitcher, None),
+        KeyBinding::new(primary!("p"), CommandPalette, None),
         KeyBinding::new(primary!("w"), CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
@@ -236,6 +253,8 @@ pub struct Workspace {
     /// The pane that takes what is opened.
     pane: usize,
     next_tab: usize,
+    /// Notes opened lately, the latest first, for the quick switcher.
+    recent: Vec<String>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -280,6 +299,7 @@ impl Workspace {
             panes: Vec::new(),
             pane: 0,
             next_tab: 0,
+            recent: Vec::new(),
             _tasks: vec![connected],
         };
         let tab = workspace.make_tab(window, cx);
@@ -590,6 +610,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(false, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_back(true, cx)))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split_right(window, cx)))
+            .on_action(cx.listener(|this, _: &QuickSwitcher, window, cx| this.open_switcher(window, cx)))
+            .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)))
+            .on_action(cx.listener(|this, _: &DeleteNote, window, cx| this.delete_active_note(window, cx)))
             .child(self.render_sidebar(cx))
             .child(
                 div()

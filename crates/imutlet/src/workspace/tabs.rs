@@ -180,7 +180,10 @@ impl Workspace {
                         editor.reset(&text, false, cx);
                         editor.version()
                     });
-                    tab.note = Some(OpenNote { path, modified, saved_version: version, saving: false, conflict: false });
+                    tab.note = Some(OpenNote { path: path.clone(), modified, saved_version: version, saving: false, conflict: false });
+                    this.recent.retain(|recent| *recent != path);
+                    this.recent.insert(0, path);
+                    this.recent.truncate(50);
                     this.refocus = true;
                     this.status = None;
                 }

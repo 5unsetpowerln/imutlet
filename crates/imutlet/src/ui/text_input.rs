@@ -18,7 +18,7 @@ use crate::editor::{
 };
 use crate::theme::{self, color, color_alpha, text_font};
 
-actions!(text_input, [Confirm, Cancel]);
+actions!(text_input, [Confirm, ConfirmSecondary, ConfirmShift, Cancel]);
 
 const KEY_CONTEXT: &str = "TextInput";
 const FONT_SIZE: f32 = 14.;
@@ -41,6 +41,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("enter", Confirm, context),
+        KeyBinding::new(primary!("enter"), ConfirmSecondary, context),
+        KeyBinding::new("shift-enter", ConfirmShift, context),
         KeyBinding::new("escape", Cancel, context),
         KeyBinding::new(primary!("a"), SelectAll, context),
         KeyBinding::new(primary!("z"), Undo, context),
@@ -79,7 +81,8 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextInputEvent {
     Changed,
-    Confirm,
+    /// Enter, with the primary modifier (`secondary`) or shift held.
+    Confirm { secondary: bool, shift: bool },
     Cancel,
     /// Up or down: a picker moves its selection.
     Up,
@@ -315,7 +318,9 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(|_, _: &MoveUp, _, cx| cx.emit(TextInputEvent::Up)))
             .on_action(cx.listener(|_, _: &MoveDown, _, cx| cx.emit(TextInputEvent::Down)))
-            .on_action(cx.listener(|_, _: &Confirm, _, cx| cx.emit(TextInputEvent::Confirm)))
+            .on_action(cx.listener(|_, _: &Confirm, _, cx| cx.emit(TextInputEvent::Confirm { secondary: false, shift: false })))
+            .on_action(cx.listener(|_, _: &ConfirmSecondary, _, cx| cx.emit(TextInputEvent::Confirm { secondary: true, shift: false })))
+            .on_action(cx.listener(|_, _: &ConfirmShift, _, cx| cx.emit(TextInputEvent::Confirm { secondary: false, shift: true })))
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(TextInputEvent::Cancel)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

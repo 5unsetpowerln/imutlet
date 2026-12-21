@@ -75,6 +75,7 @@ impl Render for DragPreview {
 
 pub(super) enum Overlay {
     Menu(Menu),
+    Picker(super::picker::Picker),
     Prompt(Prompt),
     Confirm(ConfirmDelete),
 }
@@ -91,7 +92,7 @@ pub(super) struct HeldNote {
 
 /// Checks a name typed for a file or folder, and gives the file name to use: a note
 /// gets ".md" unless it has it.
-fn file_name(typed: &str, note: bool) -> Result<String, String> {
+pub(super) fn file_name(typed: &str, note: bool) -> Result<String, String> {
     let name = typed.trim();
     if name.is_empty() {
         return Err("Type a name.".into());
@@ -179,7 +180,7 @@ impl Workspace {
             input
         });
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &TextInputEvent, window, cx| match event {
-            TextInputEvent::Confirm => this.confirm_prompt(window, cx),
+            TextInputEvent::Confirm { .. } => this.confirm_prompt(window, cx),
             TextInputEvent::Cancel => this.close_overlay(window, cx),
             TextInputEvent::Changed => {
                 if let Some(Overlay::Prompt(prompt)) = &mut this.overlay {
@@ -245,7 +246,7 @@ impl Workspace {
         }
     }
 
-    fn create_note(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(super) fn create_note(&mut self, path: String, cx: &mut Context<Self>) {
         let target = path.clone();
         let job = move |fs: &dyn Fs| {
             if fs.stat(&target)?.is_some() {
@@ -499,6 +500,7 @@ impl Workspace {
     pub(super) fn render_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         Some(match self.overlay.as_ref()? {
             Overlay::Menu(menu) => self.render_menu(menu, cx).into_any_element(),
+            Overlay::Picker(picker) => self.render_picker(picker, cx).into_any_element(),
             Overlay::Prompt(prompt) => {
                 let body = div()
                     .flex()
