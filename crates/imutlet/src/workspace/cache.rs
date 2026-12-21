@@ -108,6 +108,10 @@ impl Workspace {
     /// What depends on the notes' text follows a change of it.
     pub(super) fn cache_changed(&mut self, cx: &mut Context<Self>) {
         self.run_search(cx);
+        let editors: Vec<_> = self.tabs().filter(|tab| tab.note.is_some()).map(|tab| tab.editor.clone()).collect();
+        for editor in editors {
+            editor.update(cx, |editor, cx| editor.refresh_note_embeds(cx));
+        }
         cx.notify();
     }
 }

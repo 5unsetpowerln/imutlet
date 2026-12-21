@@ -2,6 +2,7 @@
 //! the selection show their source and every other line is rendered.
 
 mod element;
+mod embed;
 mod suggest;
 mod table;
 
@@ -167,6 +168,8 @@ pub enum EditorEvent {
 pub enum ImageState {
     Loading,
     Ready { image: Arc<Image>, width: f32, height: f32 },
+    /// An embedded note, or the part of it under a heading.
+    Note(Arc<str>),
     Failed(String),
 }
 

@@ -19,6 +19,7 @@ use gpui::{
 use imutlet_highlight::Token;
 use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, LineInfo, LineKind, Style, TASK_OPEN, display_line};
 
+use super::embed::{EmbedLayout, layout_embed};
 use super::table::{TableRow, callout_color};
 use super::{Editor, EditorEvent, ImageState};
 use crate::theme::{self, color, color_alpha, mono_font, text_font, token_color};
@@ -144,6 +145,8 @@ pub(super) struct LineLayout {
     images: Vec<(Bounds<Pixels>, Arc<Image>)>,
     /// Why an embedded image is not shown, where it would be.
     notes: Vec<(Point<Pixels>, ShapedLine)>,
+    /// The notes the line embeds, under its text.
+    embeds: Vec<EmbedLayout>,
 }
 
 impl LineLayout {
@@ -360,6 +363,7 @@ impl Editor {
             label,
             images: Vec::new(),
             notes: Vec::new(),
+            embeds: Vec::new(),
         };
         line.bottom = text_origin.y + line.text_height() + style.pad_bottom;
         if !active && info.table.is_some() {
@@ -404,6 +408,12 @@ impl Editor {
                     let shaped = window.text_system().shape_line(text.into(), px(NOTE_SIZE), &[run], None);
                     line.notes.push((point(text_origin.x, y), shaped));
                     y += px(NOTE_SIZE * LINE_SPACING);
+                }
+                ImageState::Note(text) => {
+                    let origin = point(text_origin.x, y + px(IMAGE_GAP / 2.));
+                    let embed = layout_embed(text, origin, px(column), window);
+                    y = embed.frame.bottom() + px(IMAGE_GAP / 2.);
+                    line.embeds.push(embed);
                 }
                 ImageState::Loading => {}
             }
@@ -735,6 +745,11 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
             };
             window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(3.), line.bottom)), bar));
         }
+        for embed in &line.embeds {
+            window.paint_quad(fill(embed.frame, color(theme::PANEL)));
+            let bar = Bounds::new(embed.frame.origin, size(px(3.), embed.frame.size.height));
+            window.paint_quad(fill(bar, color(theme::ACCENT)));
+        }
         if let Some(table) = &line.table {
             paint_table_row(line, table, window);
             continue;
@@ -760,6 +775,9 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
             continue;
         }
         let _ = line.wrapped.paint(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
+        for (origin, wrapped, height) in line.embeds.iter().flat_map(|embed| &embed.lines) {
+            let _ = wrapped.paint(*origin, *height, TextAlign::Left, None, window, cx);
+        }
         for (origin, note) in &line.notes {
             let _ = note.paint(*origin, px(NOTE_SIZE * LINE_SPACING), TextAlign::Left, None, window, cx);
         }

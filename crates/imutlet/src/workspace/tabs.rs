@@ -8,6 +8,7 @@ use gpui::{
 };
 use imutlet_remote::Error;
 
+use super::links::with_extension;
 use super::{AUTOSAVE_DELAY, PRIMARY, Workspace, conflict_message, image_state, join, normalize, parent, resolve_in, timestamp};
 use crate::editor::{Editor, EditorEvent, ImageState};
 use crate::theme::{self, color};
@@ -70,6 +71,17 @@ pub(super) enum Reveal {
     Range(std::ops::Range<usize>),
     /// A heading to go to, as a link to `Note#Heading` asks.
     Heading(String),
+}
+
+/// The part of a note under a heading of a name, up to the next heading of the same
+/// level or higher, as `![[Note#Heading]]` embeds it.
+pub(super) fn section<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
+    let wanted = wanted.trim().to_lowercase();
+    let found = imutlet_markdown::headings(text);
+    let index = found.iter().position(|heading| heading.text.to_lowercase() == wanted)?;
+    let level = found[index].level;
+    let end = found[index + 1..].iter().find(|heading| heading.level <= level).map_or(text.len(), |heading| heading.offset);
+    Some(text[found[index].offset..end].trim_end())
 }
 
 /// Where a note's heading of a name starts, case ignored, as links name headings.
@@ -412,6 +424,30 @@ impl Workspace {
             return;
         }
         let note = tab.path().map(str::to_string);
+        // A note, or a part of one: "Note", "Note#Heading", "#Heading" of this note.
+        let (file, heading) = source.split_once('#').map_or((source.as_str(), None), |(file, heading)| (file, Some(heading)));
+        let is_note = !file.rsplit('/').next().unwrap_or(file).contains('.') || file.ends_with(".md");
+        if is_note {
+            let text = if file.is_empty() {
+                Some(editor.read(cx).text().to_string())
+            } else {
+                let path = resolve_in(&self.index, &self.note_dir(id), &with_extension(file), wiki);
+                self.cache.notes.get(&path).map(|cached| cached.text.to_string())
+            };
+            let state = match text {
+                Some(text) => match heading {
+                    Some(heading) => match section(&text, heading) {
+                        Some(part) => ImageState::Note(part.into()),
+                        None => ImageState::Failed(format!("no heading {heading} in {file}")),
+                    },
+                    None => ImageState::Note(text.into()),
+                },
+                None if self.cache.notes.is_empty() => return,
+                None => ImageState::Failed(format!("{file} is not a note of this vault")),
+            };
+            editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
+            return;
+        }
         let path = resolve_in(&self.index, &self.note_dir(id), &source, wiki);
         self.run(cx, move |fs| fs.read(&path).map(|file| image_state(&path, file.bytes)), move |this, result, cx| {
             // The tab shows another note now: the source may mean another file there.
@@ -809,7 +845,15 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{heading_offset, word_count};
+    use super::{heading_offset, section, word_count};
+
+    #[test]
+    fn embeds_the_section_under_a_heading() {
+        let text = "# A\nintro\n## B\nbody\n### C\ndeeper\n## D\nlast\n";
+        assert_eq!(section(text, "b"), Some("## B\nbody\n### C\ndeeper"));
+        assert_eq!(section(text, "D"), Some("## D\nlast"));
+        assert_eq!(section(text, "none"), None);
+    }
 
     #[test]
     fn finds_headings_by_name_ignoring_case() {
