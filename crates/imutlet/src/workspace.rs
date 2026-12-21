@@ -69,7 +69,8 @@ actions!(
         OpenNextDailyNote,
         InsertTemplate,
         BookmarkNote,
-        ShowBookmarks
+        ShowBookmarks,
+        ToggleReadingView
     ]
 );
 
@@ -95,6 +96,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("p"), CommandPalette, None),
         KeyBinding::new(primary!("shift-f"), SearchVault, None),
         KeyBinding::new(primary!("f"), FindInNote, None),
+        KeyBinding::new(primary!("e"), ToggleReadingView, None),
         KeyBinding::new(primary!("h"), ReplaceInNote, None),
         KeyBinding::new(primary!("w"), CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -761,6 +763,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenNextDailyNote, _, cx| this.step_daily(true, cx)))
             .on_action(cx.listener(|this, _: &InsertTemplate, window, cx| this.open_templates(window, cx)))
             .on_action(cx.listener(|this, _: &BookmarkNote, _, cx| this.bookmark_active_note(cx)))
+            .on_action(cx.listener(|this, _: &ToggleReadingView, _, cx| this.toggle_reading(cx)))
             .on_action(cx.listener(|this, _: &ShowBookmarks, _, cx| {
                 this.sidebar_mode = SidebarMode::Bookmarks;
                 cx.notify();

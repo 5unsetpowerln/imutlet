@@ -205,6 +205,14 @@ impl Workspace {
         self.load(id, path, true, cx);
     }
 
+    /// Switches the active note between editing and reading view.
+    pub(super) fn toggle_reading(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_tab().filter(|tab| tab.note.is_some()).map(|tab| tab.editor.clone()) {
+            editor.update(cx, |editor, cx| editor.set_reading(!editor.reading(), cx));
+            cx.notify();
+        }
+    }
+
     /// Reads a note into a tab. With `remember`, the note it showed can be gone back to.
     pub(super) fn load(&mut self, id: usize, path: String, remember: bool, cx: &mut Context<Self>) {
         self.save(id, false, cx);
@@ -813,6 +821,19 @@ impl Workspace {
     }
 
     pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Which view the note is in; a click switches, as Ctrl+E does.
+        let mode = self.active_tab().filter(|tab| tab.note.is_some()).map(|tab| {
+            let reading = tab.editor.read(cx).reading();
+            div()
+                .id("view-mode")
+                .flex_none()
+                .mr(px(12.))
+                .cursor_pointer()
+                .text_color(color(if reading { theme::LINK } else { theme::MUTED }))
+                .hover(|style| style.text_color(color(theme::TEXT)))
+                .child(if reading { "Reading" } else { "Editing" })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_reading(cx)))
+        });
         let counts = self.active_tab().filter(|tab| tab.note.is_some()).map(|tab| {
             let text = tab.editor.read(cx).text();
             let words = word_count(text);
@@ -839,6 +860,7 @@ impl Workspace {
                     .text_color(color(theme::ERROR))
                     .child(self.status.clone().unwrap_or_default()),
             )
+            .children(mode)
             .child(div().flex_none().text_color(color(theme::MUTED)).child(counts.unwrap_or_default()))
     }
 }

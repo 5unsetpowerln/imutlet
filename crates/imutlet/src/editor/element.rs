@@ -212,9 +212,13 @@ impl Editor {
         let range = selection.range();
         let buffer = self.document.buffer();
         let head_row = buffer.row_for_offset(selection.head);
-        let active_rows = self
-            .analysis
-            .active_rows(buffer.row_for_offset(range.start)..=buffer.row_for_offset(range.end));
+        // Reading view shows every row rendered.
+        #[allow(clippy::reversed_empty_ranges)]
+        let active_rows = if self.reading {
+            1..=0
+        } else {
+            self.analysis.active_rows(buffer.row_for_offset(range.start)..=buffer.row_for_offset(range.end))
+        };
         let row_count = buffer.line_count();
 
         // Heights: measured where known, estimated elsewhere.
@@ -299,7 +303,7 @@ impl Editor {
                 let rects = range_rects(&line.wrapped, start, end, line.line_height(), range.end > row_end, width);
                 selection_rects.extend(rects.into_iter().map(|rect| rect + line.text_origin));
             }
-            if line.row == head_row {
+            if line.row == head_row && !self.reading {
                 let index = line.display.display_offset(selection.head - row_start);
                 if let Some(position) = line.caret_position(index) {
                     let origin = line.text_origin + position;

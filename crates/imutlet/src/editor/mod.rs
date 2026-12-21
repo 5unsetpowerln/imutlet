@@ -69,6 +69,8 @@ actions!(
 );
 
 const KEY_CONTEXT: &str = "Editor";
+/// The key context in reading view, where only keys that move and copy are bound.
+const READING_CONTEXT: &str = "EditorReading";
 const INDENT: &str = "    ";
 
 /// A keystroke with the platform's primary modifier: cmd on macOS, ctrl elsewhere.
@@ -146,6 +148,19 @@ pub fn bind_keys(cx: &mut App) {
         ]);
     }
     cx.bind_keys(bindings);
+    let reading = Some(READING_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("up", MoveUp, reading),
+        KeyBinding::new("down", MoveDown, reading),
+        KeyBinding::new("pageup", PageUp, reading),
+        KeyBinding::new("pagedown", PageDown, reading),
+        KeyBinding::new("space", PageDown, reading),
+        KeyBinding::new("shift-space", PageUp, reading),
+        KeyBinding::new(primary!("a"), SelectAll, reading),
+        KeyBinding::new(primary!("c"), Copy, reading),
+        KeyBinding::new(if cfg!(target_os = "macos") { "cmd-up" } else { "ctrl-home" }, MoveDocStart, reading),
+        KeyBinding::new(if cfg!(target_os = "macos") { "cmd-down" } else { "ctrl-end" }, MoveDocEnd, reading),
+    ]);
     // After the editor's own, so that they win while suggestions show.
     suggest::bind_keys(cx);
 }
@@ -202,6 +217,8 @@ pub struct Editor {
     /// Ranges painted behind the text, as the find bar's matches.
     marks: Vec<Range<usize>>,
     suggestions: Option<Suggestions>,
+    /// Reading view: everything rendered, no caret, no edits but checkboxes.
+    reading: bool,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -234,6 +251,7 @@ impl Editor {
             wanted_images: Vec::new(),
             marks: Vec::new(),
             suggestions: None,
+            reading: false,
         }
     }
 
@@ -281,6 +299,17 @@ impl Editor {
         self.document.edit_many(edits);
         self.marked = None;
         cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn reading(&self) -> bool {
+        self.reading
+    }
+
+    pub fn set_reading(&mut self, reading: bool, cx: &mut Context<Self>) {
+        self.reading = reading;
+        self.suggestions = None;
+        self.marked = None;
         cx.notify();
     }
 
@@ -551,7 +580,7 @@ impl Editor {
             self.toggle_task(task, window, cx);
             return;
         }
-        if event.modifiers.secondary(cx)
+        if (event.modifiers.secondary(cx) || self.reading)
             && let Some((target, wiki)) = hit.link
         {
             cx.emit(EditorEvent::OpenLink { target, wiki });
@@ -606,7 +635,7 @@ impl Render for Editor {
             self.suggestions = None;
         }
         let mut key_context = KeyContext::default();
-        key_context.add(KEY_CONTEXT);
+        key_context.add(if self.reading { READING_CONTEXT } else { KEY_CONTEXT });
         if self.suggestions.is_some() {
             key_context.add(suggest::SUGGESTING);
         }
@@ -770,6 +799,9 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reading {
+            return;
+        }
         let range = range_utf16
             .map(|range| self.document.buffer().range_from_utf16(&range))
             .or(self.marked.clone())
@@ -785,6 +817,9 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reading {
+            return;
+        }
         let range = range_utf16
             .map(|range| self.document.buffer().range_from_utf16(&range))
             .or(self.marked.clone())
