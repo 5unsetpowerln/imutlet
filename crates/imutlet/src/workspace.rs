@@ -80,7 +80,8 @@ actions!(
         OpenGraph,
         ShowLocalGraph,
         MoveNote,
-        RevealActiveFile
+        RevealActiveFile,
+        ExtractSelection
     ]
 );
 
@@ -866,6 +867,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenGraph, _, cx| this.open_graph(cx)))
             .on_action(cx.listener(|this, _: &ShowLocalGraph, _, cx| this.show_panel(Panel::Graph, cx)))
             .on_action(cx.listener(|this, _: &MoveNote, window, cx| this.open_folders(window, cx)))
+            .on_action(cx.listener(|this, _: &ExtractSelection, window, cx| {
+                let Some(tab) = this.active_tab().filter(|tab| tab.note.is_some()) else {
+                    return;
+                };
+                let (id, editor) = (tab.id, tab.editor.read(cx));
+                let range = editor.selected_range();
+                if range.is_empty() {
+                    this.status = Some("Select the text to extract first.".into());
+                    cx.notify();
+                    return;
+                }
+                let text = editor.text()[range.clone()].to_string();
+                this.start(FileAction::Extract { id, range, text }, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &RevealActiveFile, _, cx| {
                 if let Some(path) = this.active_note().map(|note| note.path.clone()) {
                     this.reveal_dir(parent(&path), cx);

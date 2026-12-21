@@ -19,6 +19,9 @@ pub(super) enum FileAction {
     Rename { path: String, is_dir: bool },
     Delete { path: String, is_dir: bool },
     ToggleBookmark { path: String },
+    /// Moves the text selected in tab `id` into a new note next to its own, leaving a
+    /// link in its place.
+    Extract { id: usize, range: std::ops::Range<usize>, text: String },
 }
 
 pub(super) struct Menu {
@@ -183,6 +186,7 @@ impl Workspace {
                 let stem = if *is_dir || name.ends_with(".md") { shown.len() } else { shown.rfind('.').unwrap_or(shown.len()) };
                 (format!("Rename {path}"), shown.to_string(), Some(0..stem))
             }
+            FileAction::Extract { .. } => ("Extract the selection to a new note".to_string(), "Untitled".to_string(), None),
             // Handled above, without a prompt.
             FileAction::Delete { .. } | FileAction::ToggleBookmark { .. } => unreachable!(),
         };
@@ -235,7 +239,7 @@ impl Workspace {
         let typed = prompt.input.read(cx).text().to_string();
         let action = prompt.action.clone();
         let note = match &action {
-            FileAction::NewNote { .. } => true,
+            FileAction::NewNote { .. } | FileAction::Extract { .. } => true,
             FileAction::Rename { path, is_dir } => !is_dir && path.ends_with(".md"),
             _ => false,
         };
@@ -255,8 +259,53 @@ impl Workspace {
                     self.move_path(path, target, cx);
                 }
             }
+            FileAction::Extract { id, range, text } => {
+                let dir = self.tab(id).and_then(|tab| tab.path()).map_or("", parent).to_string();
+                self.extract(id, range, text, join(&dir, &name), cx);
+            }
             FileAction::Delete { .. } | FileAction::ToggleBookmark { .. } => {}
         }
+    }
+
+    /// Writes `text` to a new note at `path`, then puts a link to it in place of
+    /// `range` in tab `id`, if that range still holds the text.
+    fn extract(&mut self, id: usize, range: std::ops::Range<usize>, text: String, path: String, cx: &mut Context<Self>) {
+        let (target, bytes) = (path.clone(), text.clone().into_bytes());
+        let job = move |fs: &dyn Fs| {
+            if fs.stat(&target)?.is_some() {
+                return Err(Error::Io(format!("{target} already exists")));
+            }
+            fs.write(&target, &bytes, None).map(drop)
+        };
+        self.run(cx, job, move |this, result, cx| {
+            if let Err(error) = result {
+                return this.prompt_failed(error.to_string(), cx);
+            }
+            this.overlay = None;
+            this.index_file(path.clone());
+            this.cache.put(path.clone(), &text, 0);
+            this.reveal(&path, cx);
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            let unique = this.index.get(name).is_none_or(|paths| paths.len() == 1);
+            let written = if unique { name } else { path.as_str() };
+            let link = format!("[[{}]]", written.strip_suffix(".md").unwrap_or(written));
+            let Some(editor) = this.tab(id).map(|tab| tab.editor.clone()) else {
+                return;
+            };
+            let unchanged = editor.read(cx).text().get(range.clone()) == Some(text.as_str());
+            if unchanged {
+                let after = range.start + link.len();
+                editor.update(cx, |editor, cx| {
+                    editor.apply_edits(vec![(range, link)], cx);
+                    editor.select_range(after..after, cx);
+                });
+            } else {
+                this.status = Some(format!("{path} was made, but the selection changed, so no link was put in its place."));
+            }
+            this.refocus = true;
+            cx.notify();
+        })
+        .detach();
     }
 
     pub(super) fn create_note(&mut self, path: String, cx: &mut Context<Self>) {
