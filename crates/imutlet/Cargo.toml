@@ -15,3 +15,6 @@ imutlet_highlight = { path = "../highlight" }
 imutlet_markdown = { path = "../markdown" }
 imutlet_remote = { path = "../remote" }
 imutlet_text = { path = "../text" }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

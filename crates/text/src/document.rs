@@ -114,6 +114,13 @@ impl Document {
     /// the selection inside text they are composing.
     pub fn set_selection_in_group(&mut self, selection: Selection) {
         self.selection = Selection::new(self.buffer.clip(selection.anchor), self.buffer.clip(selection.head));
+        // The group's edits now end with this selection, so the next edit of the
+        // composition, which starts from it, still joins the group.
+        if self.group_open
+            && let Some(last) = self.undo.last_mut()
+        {
+            last.after = self.selection;
+        }
     }
 
     pub fn break_undo_group(&mut self) {
@@ -284,6 +291,25 @@ mod tests {
         assert!(document.redo());
         assert_eq!(document.text(), "\u{65e5}\u{672c}\u{8a9e} text");
         assert_eq!(document.selection(), Selection::cursor("\u{65e5}\u{672c}\u{8a9e} text".len()));
+    }
+
+    #[test]
+    fn a_composition_that_selects_its_candidate_is_one_step() {
+        let start = Instant::now();
+        let mut document = Document::new("x");
+        document.set_selection(Selection::cursor(1));
+        // An input method shows "nihongo" in hiragana, replaces it with the kanji and
+        // selects them as the candidate, then commits them.
+        let kana = "\u{306b}\u{307b}\u{3093}\u{3054}";
+        let kanji = "\u{65e5}\u{672c}\u{8a9e}";
+        document.edit_at(1..1, kana, EditKind::Typing, start);
+        document.edit_at(1..1 + kana.len(), kanji, EditKind::Typing, start);
+        document.set_selection_in_group(Selection::new(1, 1 + kanji.len()));
+        document.edit_at(1..1 + kanji.len(), kanji, EditKind::Typing, start);
+        assert_eq!(document.text(), format!("x{kanji}"));
+        assert!(document.undo());
+        assert_eq!(document.text(), "x");
+        assert!(!document.can_undo());
     }
 
     #[test]

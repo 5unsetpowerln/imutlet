@@ -767,3 +767,89 @@ impl EntityInputHandler for Editor {
         Some(self.document.buffer().offset_to_utf16(hit.offset))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    // "niho" and "nihongo" in hiragana, as an input method shows them while composing,
+    // and the kanji "nihongo" converts to.
+    const NIHO: &str = "\u{306b}\u{307b}";
+    const NIHONGO: &str = "\u{306b}\u{307b}\u{3093}\u{3054}";
+    const KANJI: &str = "\u{65e5}\u{672c}\u{8a9e}";
+
+    fn editor_at_end<'a>(text: &str, cx: &'a mut TestAppContext) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(text, cx));
+        editor.update(cx, |editor, _| {
+            let end = editor.text().len();
+            editor.document.set_selection(Selection::cursor(end));
+        });
+        (editor, cx)
+    }
+
+    fn selected(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) -> Option<Range<usize>> {
+        editor.selected_text_range(false, window, cx).map(|selection| selection.range)
+    }
+
+    #[gpui::test]
+    fn composes_converts_and_commits(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at_end("Note: ", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, NIHO, Some(2..2), window, cx);
+            assert_eq!(editor.text(), format!("Note: {NIHO}"));
+            assert_eq!(editor.marked_text_range(window, cx), Some(6..8));
+            assert_eq!(selected(editor, window, cx), Some(8..8));
+
+            editor.replace_and_mark_text_in_range(None, NIHONGO, Some(4..4), window, cx);
+            assert_eq!(editor.text(), format!("Note: {NIHONGO}"));
+            assert_eq!(editor.marked_text_range(window, cx), Some(6..10));
+
+            // A conversion candidate comes selected.
+            editor.replace_and_mark_text_in_range(None, KANJI, Some(0..3), window, cx);
+            assert_eq!(editor.text(), format!("Note: {KANJI}"));
+            assert_eq!(editor.marked_text_range(window, cx), Some(6..9));
+            assert_eq!(selected(editor, window, cx), Some(6..9));
+
+            editor.replace_text_in_range(None, KANJI, window, cx);
+            assert_eq!(editor.text(), format!("Note: {KANJI}"));
+            assert_eq!(editor.marked_text_range(window, cx), None);
+            assert_eq!(selected(editor, window, cx), Some(9..9));
+            assert_eq!(editor.text_for_range(6..9, &mut None, window, cx).as_deref(), Some(KANJI));
+
+            // The whole composition is one step to undo.
+            assert!(editor.document.undo());
+            assert_eq!(editor.text(), "Note: ");
+        });
+    }
+
+    #[gpui::test]
+    fn cancels_a_composition(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at_end("a", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, NIHO, Some(2..2), window, cx);
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+            assert_eq!(editor.text(), "a");
+            assert_eq!(editor.marked_text_range(window, cx), None);
+            assert_eq!(selected(editor, window, cx), Some(1..1));
+        });
+    }
+
+    #[gpui::test]
+    fn counts_utf16_around_an_emoji(cx: &mut TestAppContext) {
+        // A smiling face: two UTF-16 units, four bytes.
+        let (editor, cx) = editor_at_end("\u{1f600}x", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(selected(editor, window, cx), Some(3..3));
+            assert_eq!(editor.text_length_utf16(window, cx), Some(3));
+            editor.replace_and_mark_text_in_range(Some(2..3), NIHO, Some(1..1), window, cx);
+            assert_eq!(editor.text(), format!("\u{1f600}{NIHO}"));
+            assert_eq!(editor.marked_text_range(window, cx), Some(2..4));
+            assert_eq!(selected(editor, window, cx), Some(3..3));
+            editor.unmark_text(window, cx);
+            assert_eq!(editor.marked_text_range(window, cx), None);
+            assert_eq!(editor.text(), format!("\u{1f600}{NIHO}"));
+        });
+    }
+}
