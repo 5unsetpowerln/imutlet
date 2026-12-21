@@ -22,6 +22,7 @@ use crate::theme::{self, color};
 use crate::ui::text_input::{Cancel, Confirm};
 use crate::ui::{TextInput, TextInputEvent};
 
+mod bookmarks;
 mod cache;
 mod daily;
 mod files;
@@ -66,7 +67,9 @@ actions!(
         OpenDailyNote,
         OpenPreviousDailyNote,
         OpenNextDailyNote,
-        InsertTemplate
+        InsertTemplate,
+        BookmarkNote,
+        ShowBookmarks
     ]
 );
 
@@ -254,6 +257,7 @@ fn walk(fs: &dyn Fs) -> Vec<String> {
 enum SidebarMode {
     Files,
     Search,
+    Bookmarks,
 }
 
 struct Row {
@@ -619,9 +623,11 @@ impl Workspace {
             .px(px(8.))
             .pb(px(6.))
             .child(mode_button("mode-files", "Files", SidebarMode::Files, cx))
-            .child(mode_button("mode-search", "Search", SidebarMode::Search, cx));
+            .child(mode_button("mode-search", "Search", SidebarMode::Search, cx))
+            .child(mode_button("mode-bookmarks", "Bookmarks", SidebarMode::Bookmarks, cx));
         let body = match self.sidebar_mode {
             SidebarMode::Search => self.render_search(cx).into_any_element(),
+            SidebarMode::Bookmarks => self.render_bookmarks(cx).into_any_element(),
             SidebarMode::Files => div()
                 .flex_1()
                 .min_h(px(0.))
@@ -754,6 +760,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenPreviousDailyNote, _, cx| this.step_daily(false, cx)))
             .on_action(cx.listener(|this, _: &OpenNextDailyNote, _, cx| this.step_daily(true, cx)))
             .on_action(cx.listener(|this, _: &InsertTemplate, window, cx| this.open_templates(window, cx)))
+            .on_action(cx.listener(|this, _: &BookmarkNote, _, cx| this.bookmark_active_note(cx)))
+            .on_action(cx.listener(|this, _: &ShowBookmarks, _, cx| {
+                this.sidebar_mode = SidebarMode::Bookmarks;
+                cx.notify();
+            }))
             .child(self.render_sidebar(cx))
             .child(
                 div()

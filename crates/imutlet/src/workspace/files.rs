@@ -18,6 +18,7 @@ pub(super) enum FileAction {
     NewFolder { dir: String },
     Rename { path: String, is_dir: bool },
     Delete { path: String, is_dir: bool },
+    ToggleBookmark { path: String },
 }
 
 pub(super) struct Menu {
@@ -131,10 +132,12 @@ impl Workspace {
             Some((path, true)) => {
                 items.push(("New note".into(), FileAction::NewNote { dir: path.clone() }));
                 items.push(("New folder".into(), FileAction::NewFolder { dir: path.clone() }));
+                items.push((self.bookmark_label(&path), FileAction::ToggleBookmark { path: path.clone() }));
                 items.push(("Rename...".into(), FileAction::Rename { path: path.clone(), is_dir: true }));
                 items.push(("Delete".into(), FileAction::Delete { path, is_dir: true }));
             }
             Some((path, false)) => {
+                items.push((self.bookmark_label(&path), FileAction::ToggleBookmark { path: path.clone() }));
                 items.push(("Rename...".into(), FileAction::Rename { path: path.clone(), is_dir: false }));
                 items.push(("Delete".into(), FileAction::Delete { path, is_dir: false }));
             }
@@ -147,9 +150,17 @@ impl Workspace {
         cx.notify();
     }
 
+    fn bookmark_label(&self, path: &str) -> SharedString {
+        if self.vault_settings.bookmarks.iter().any(|bookmark| bookmark == path) { "Remove bookmark" } else { "Bookmark" }.into()
+    }
+
     /// Starts an action: asks for a name, or to confirm a delete.
     pub(super) fn start(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.fs.is_none() {
+            return;
+        }
+        if let FileAction::ToggleBookmark { path } = &action {
+            self.toggle_bookmark(path.clone(), cx);
             return;
         }
         if let FileAction::Delete { path, is_dir } = &action {
@@ -171,7 +182,8 @@ impl Workspace {
                 let stem = if *is_dir || name.ends_with(".md") { shown.len() } else { shown.rfind('.').unwrap_or(shown.len()) };
                 (format!("Rename {path}"), shown.to_string(), Some(0..stem))
             }
-            FileAction::Delete { .. } => unreachable!(),
+            // Handled above, without a prompt.
+            FileAction::Delete { .. } | FileAction::ToggleBookmark { .. } => unreachable!(),
         };
         let input = cx.new(|cx| {
             let mut input = TextInput::new("Name", cx);
@@ -242,7 +254,7 @@ impl Workspace {
                     self.move_path(path, target, cx);
                 }
             }
-            FileAction::Delete { .. } => {}
+            FileAction::Delete { .. } | FileAction::ToggleBookmark { .. } => {}
         }
     }
 
@@ -455,6 +467,7 @@ impl Workspace {
         }
         self.listings.retain(|dir, _| !inside(dir, from));
         self.cache.moved(from, to);
+        self.bookmarks_moved(from, to, cx);
         let follow = |path: &mut String| {
             if inside(path, from) {
                 *path = format!("{to}{}", &path[from.len()..]);
@@ -476,6 +489,7 @@ impl Workspace {
     /// Forgets a file or folder that left the vault.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         self.unindex(path);
+        self.bookmarks_forget(path, cx);
         self.cache.remove_inside(path);
         self.cache_changed(cx);
         self.expanded.retain(|dir| !inside(dir, path));
