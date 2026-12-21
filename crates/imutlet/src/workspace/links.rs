@@ -123,20 +123,23 @@ impl Workspace {
     /// the change is saved and undone like typing, and in the other notes on disk.
     pub(super) fn relink(&mut self, from: String, to: String, before: Index, cx: &mut Context<Self>) {
         let relink = Arc::new(Relink { from, to, before, after: self.index.clone() });
-        let open = self.note.as_ref().map(|note| note.path.clone());
-        if let Some(path) = &open {
-            let edits = link_edits(self.editor.read(cx).text(), &relink.back(path), path, &relink);
-            if !edits.is_empty() {
-                self.editor.update(cx, |editor, cx| editor.apply_edits(edits, cx));
+        // One tab per open note: its twins show the edit and leave the save to it.
+        let mut open: Vec<String> = Vec::new();
+        let mut editors = Vec::new();
+        for tab in self.tabs() {
+            if let Some(path) = tab.path().filter(|path| !open.iter().any(|done| done == path)) {
+                open.push(path.to_string());
+                editors.push((path.to_string(), tab.editor.clone()));
             }
         }
-        let notes: Vec<String> = relink
-            .after
-            .values()
-            .flatten()
-            .filter(|path| path.ends_with(".md") && Some(*path) != open.as_ref())
-            .cloned()
-            .collect();
+        for (path, editor) in editors {
+            let edits = link_edits(editor.read(cx).text(), &relink.back(&path), &path, &relink);
+            if !edits.is_empty() {
+                editor.update(cx, |editor, cx| editor.apply_edits(edits, cx));
+            }
+        }
+        let notes: Vec<String> =
+            relink.after.values().flatten().filter(|path| path.ends_with(".md") && !open.contains(path)).cloned().collect();
         let job = move |fs: &dyn Fs| -> Vec<(String, Error)> {
             let mut failures = Vec::new();
             for note in notes {

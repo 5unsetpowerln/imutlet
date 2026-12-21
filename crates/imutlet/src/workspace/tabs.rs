@@ -1,0 +1,723 @@
+//! The note area: panes side by side, each holding tabs, each tab an editor of one
+//! note with its own history to go back and forward through. Tabs of the same note
+//! are kept in step: an edit in one shows in the others, and one of them saves it.
+
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, Image, MouseButton, MouseDownEvent, NavigationDirection, Subscription,
+    Task, Window, div, prelude::*, px,
+};
+use imutlet_remote::Error;
+
+use super::{AUTOSAVE_DELAY, PRIMARY, Workspace, conflict_message, image_state, join, parent, resolve_in, timestamp};
+use crate::editor::{Editor, EditorEvent, ImageState};
+use crate::theme::{self, color};
+
+pub(super) struct OpenNote {
+    pub path: String,
+    /// The modification time of the version on disk this one is based on.
+    pub modified: i64,
+    /// The editor's version that is on disk.
+    pub saved_version: u64,
+    pub saving: bool,
+    /// The file changed elsewhere while it had unsaved edits here.
+    pub conflict: bool,
+}
+
+pub(super) struct Tab {
+    pub id: usize,
+    pub editor: Entity<Editor>,
+    pub note: Option<OpenNote>,
+    /// The note being read into this tab.
+    pub opening: Option<String>,
+    pub back: Vec<String>,
+    pub forward: Vec<String>,
+    pub save_task: Option<Task<()>>,
+    _subscription: Subscription,
+}
+
+impl Tab {
+    pub fn path(&self) -> Option<&str> {
+        self.note.as_ref().map(|note| note.path.as_str())
+    }
+
+    pub fn unsaved(&self, cx: &App) -> bool {
+        self.note.as_ref().is_some_and(|note| note.saving || self.editor.read(cx).version() != note.saved_version)
+    }
+
+    fn title(&self) -> String {
+        match self.path().or(self.opening.as_deref()) {
+            Some(path) => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                name.strip_suffix(".md").unwrap_or(name).to_string()
+            }
+            None => "New tab".into(),
+        }
+    }
+}
+
+pub(super) struct Pane {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenIn {
+    Current,
+    NewTab,
+}
+
+/// Words: runs of letters, with each CJK character a word.
+fn word_count(text: &str) -> usize {
+    let cjk = |c: char| matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0xac00..=0xd7af);
+    let mut words = 0;
+    let mut in_word = false;
+    for c in text.chars() {
+        if cjk(c) {
+            words += 1;
+            in_word = false;
+        } else if c.is_alphanumeric() || c == '\'' || c == '-' || c == '_' {
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+        }
+    }
+    words
+}
+
+impl Workspace {
+    pub(super) fn make_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Tab {
+        let id = self.next_tab;
+        self.next_tab += 1;
+        let editor = cx.new(|cx| Editor::new("", cx));
+        let subscription = cx.subscribe_in(&editor, window, move |this, _, event: &EditorEvent, window, cx| {
+            this.on_editor_event(id, event, window, cx)
+        });
+        Tab { id, editor, note: None, opening: None, back: Vec::new(), forward: Vec::new(), save_task: None, _subscription: subscription }
+    }
+
+    pub(super) fn active_tab(&self) -> Option<&Tab> {
+        let pane = self.panes.get(self.pane)?;
+        pane.tabs.get(pane.active)
+    }
+
+    pub(super) fn active_note(&self) -> Option<&OpenNote> {
+        self.active_tab()?.note.as_ref()
+    }
+
+    pub(super) fn tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.panes.iter().flat_map(|pane| &pane.tabs)
+    }
+
+    pub(super) fn tabs_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
+        self.panes.iter_mut().flat_map(|pane| &mut pane.tabs)
+    }
+
+    pub(super) fn tab(&self, id: usize) -> Option<&Tab> {
+        self.tabs().find(|tab| tab.id == id)
+    }
+
+    pub(super) fn tab_mut(&mut self, id: usize) -> Option<&mut Tab> {
+        self.tabs_mut().find(|tab| tab.id == id)
+    }
+
+    /// Adds an empty tab after the focused pane's active one and makes it active.
+    pub(super) fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let tab = self.make_tab(window, cx);
+        let id = tab.id;
+        let pane = &mut self.panes[self.pane];
+        let index = (pane.active + 1).min(pane.tabs.len());
+        pane.tabs.insert(index, tab);
+        pane.active = index;
+        self.refocus = true;
+        cx.notify();
+        id
+    }
+
+    /// Opens a note in the focused pane, in its active tab or a new one.
+    pub(super) fn open(&mut self, path: String, open_in: OpenIn, window: &mut Window, cx: &mut Context<Self>) {
+        let id = match (open_in, self.active_tab()) {
+            (OpenIn::Current, Some(tab)) => tab.id,
+            _ => self.add_tab(window, cx),
+        };
+        self.load(id, path, true, cx);
+    }
+
+    /// Reads a note into a tab. With `remember`, the note it showed can be gone back to.
+    pub(super) fn load(&mut self, id: usize, path: String, remember: bool, cx: &mut Context<Self>) {
+        self.save(id, false, cx);
+        let Some(tab) = self.tab_mut(id) else {
+            return;
+        };
+        if let Some(current) = tab.path().map(str::to_string)
+            && current != path
+            && remember
+        {
+            tab.back.push(current);
+            tab.forward.clear();
+        }
+        tab.opening = Some(path.clone());
+        cx.notify();
+        let read = path.clone();
+        self.run(cx, move |fs| fs.read(&read), move |this, result, cx| {
+            if this.tab(id).and_then(|tab| tab.opening.as_deref()) != Some(path.as_str()) {
+                return;
+            }
+            match result {
+                Ok(file) => {
+                    // A tab of the same note may hold edits not saved yet: show those.
+                    let twin = this
+                        .tabs()
+                        .find(|tab| tab.id != id && tab.path() == Some(path.as_str()))
+                        .and_then(|tab| Some((tab.editor.read(cx).text().to_string(), tab.note.as_ref()?.modified)));
+                    let (text, modified) =
+                        twin.unwrap_or_else(|| (String::from_utf8_lossy(&file.bytes).into_owned(), file.modified));
+                    let tab = this.tab_mut(id).expect("checked above");
+                    tab.opening = None;
+                    let version = tab.editor.update(cx, |editor, cx| {
+                        editor.reset(&text, false, cx);
+                        editor.version()
+                    });
+                    tab.note = Some(OpenNote { path, modified, saved_version: version, saving: false, conflict: false });
+                    this.refocus = true;
+                    this.status = None;
+                }
+                Err(error) => {
+                    if let Some(tab) = this.tab_mut(id) {
+                        tab.opening = None;
+                    }
+                    this.status = Some(format!("Could not open {path}: {error}"));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+    }
+
+    pub(super) fn schedule_save(&mut self, id: usize, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            this.update(cx, |this, cx| this.save(id, false, cx)).ok();
+        });
+        if let Some(tab) = self.tab_mut(id) {
+            tab.save_task = Some(task);
+        }
+    }
+
+    /// Writes a tab's note if it has unsaved edits. Unless `force`, the write is
+    /// refused when the file changed on disk since it was read.
+    pub(super) fn save(&mut self, id: usize, force: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        let editor = tab.editor.read(cx);
+        let version = editor.version();
+        let Some(note) = tab.note.as_ref() else {
+            return;
+        };
+        if note.saving || (!force && (note.conflict || version == note.saved_version)) {
+            return;
+        }
+        let path = note.path.clone();
+        let bytes = editor.text().as_bytes().to_vec();
+        let expected = (!force).then_some(note.modified);
+        if let Some(note) = self.tab_mut(id).and_then(|tab| tab.note.as_mut()) {
+            note.saving = true;
+        }
+        let write = path.clone();
+        self.run(cx, move |fs| fs.write(&write, &bytes, expected), move |this, result, cx| {
+            let current = this.tab(id).map(|tab| tab.editor.read(cx).version());
+            let Some(note) = this.tab_mut(id).and_then(|tab| tab.note.as_mut()).filter(|note| note.path == path) else {
+                return;
+            };
+            note.saving = false;
+            match result {
+                Ok(modified) => {
+                    note.modified = modified;
+                    note.saved_version = version;
+                    note.conflict = false;
+                    this.status = None;
+                    for twin in this.tabs_mut().filter(|tab| tab.id != id) {
+                        if let Some(note) = twin.note.as_mut().filter(|note| note.path == path) {
+                            note.modified = modified;
+                        }
+                    }
+                    if current != Some(version) {
+                        this.schedule_save(id, cx);
+                    }
+                }
+                Err(Error::Conflict { .. }) => {
+                    note.conflict = true;
+                    this.status = Some(conflict_message());
+                }
+                Err(error) => this.status = Some(format!("Could not save {path}: {error}")),
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Shows a tab's text in the other tabs of its note, which then count it as saved:
+    /// the tab it was typed in saves it.
+    fn mirror(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(source) = self.tab(id) else {
+            return;
+        };
+        let Some(path) = source.path().map(str::to_string) else {
+            return;
+        };
+        let text = source.editor.read(cx).text().to_string();
+        for twin in self.tabs_mut().filter(|tab| tab.id != id && tab.path() == Some(path.as_str())) {
+            if twin.editor.read(cx).text() == text {
+                continue;
+            }
+            let version = twin.editor.update(cx, |editor, cx| {
+                editor.reset(&text, true, cx);
+                editor.version()
+            });
+            if let Some(note) = twin.note.as_mut() {
+                note.saved_version = version;
+            }
+        }
+    }
+
+    fn on_editor_event(&mut self, id: usize, event: &EditorEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            EditorEvent::Changed => {
+                self.schedule_save(id, cx);
+                self.mirror(id, cx);
+                cx.notify();
+            }
+            EditorEvent::OpenLink { target, wiki } => self.open_link(id, target, *wiki, cx),
+            EditorEvent::NeedImage { source, wiki } => self.load_image(id, source.clone(), *wiki, cx),
+            EditorEvent::PasteImage(image) => self.paste_image(id, image, window, cx),
+        }
+    }
+
+    fn note_dir(&self, id: usize) -> String {
+        self.tab(id).and_then(Tab::path).map_or("", parent).to_string()
+    }
+
+    /// Stores a pasted image next to the tab's note and embeds it where the cursor is.
+    fn paste_image(&mut self, id: usize, image: &Image, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.tab(id).filter(|tab| tab.note.is_some()).map(|tab| tab.editor.clone()) else {
+            self.status = Some("Open a note to paste an image into.".into());
+            cx.notify();
+            return;
+        };
+        let dir = self.note_dir(id);
+        let (stamp, extension) = (timestamp(), image.format().extension());
+        let mut name = format!("Pasted image {stamp}.{extension}");
+        let mut number = 1;
+        while self.index.contains_key(&name) {
+            name = format!("Pasted image {stamp} {number}.{extension}");
+            number += 1;
+        }
+        let path = join(&dir, &name);
+        let bytes = image.bytes().to_vec();
+        let state = image_state(&name, bytes.clone());
+        self.index_file(path.clone());
+        editor.update(cx, |editor, cx| {
+            editor.set_image(&name, state, cx);
+            editor.insert(&format!("![[{name}]]"), window, cx);
+        });
+        let write = path.clone();
+        self.run(cx, move |fs| fs.write(&write, &bytes, None), move |this, result, cx| {
+            if let Err(error) = result {
+                this.status = Some(format!("Could not save the pasted image {path}: {error}"));
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    fn load_image(&mut self, id: usize, source: String, wiki: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        let editor = tab.editor.clone();
+        if source.contains("://") || source.starts_with("data:") {
+            let state = ImageState::Failed("images from the web are not loaded".into());
+            editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
+            return;
+        }
+        let note = tab.path().map(str::to_string);
+        let path = resolve_in(&self.index, &self.note_dir(id), &source, wiki);
+        self.run(cx, move |fs| fs.read(&path).map(|file| image_state(&path, file.bytes)), move |this, result, cx| {
+            // The tab shows another note now: the source may mean another file there.
+            if this.tab(id).and_then(Tab::path).map(str::to_string) != note {
+                return;
+            }
+            let state = result.unwrap_or_else(|error| ImageState::Failed(error.to_string()));
+            editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
+        })
+        .detach();
+    }
+
+    fn open_link(&mut self, id: usize, target: &str, wiki: bool, cx: &mut Context<Self>) {
+        if target.contains("://") || target.starts_with("mailto:") {
+            cx.open_url(target);
+            return;
+        }
+        let target = target.split('#').next().unwrap_or_default();
+        if target.is_empty() {
+            return;
+        }
+        let name = if target.rsplit('/').next().is_some_and(|name| name.contains('.')) {
+            target.to_string()
+        } else {
+            format!("{target}.md")
+        };
+        let path = resolve_in(&self.index, &self.note_dir(id), &name, wiki);
+        if let Some(pane) = self.panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == id)) {
+            self.pane = pane;
+        }
+        self.load(id, path, true, cx);
+    }
+
+    /// Reloads the tabs of notes changed elsewhere that have no edits of their own.
+    pub(super) fn reload_changed(&mut self, paths: &[String], cx: &mut Context<Self>) {
+        let ids: Vec<(usize, String)> = self
+            .tabs()
+            .filter_map(|tab| tab.note.as_ref().filter(|note| !note.saving && paths.contains(&note.path)).map(|note| (tab.id, note.path.clone())))
+            .collect();
+        for (id, path) in ids {
+            let read = path.clone();
+            self.run(cx, move |fs| fs.read(&read), move |this, result, cx| {
+                let Some(tab) = this.tab_mut(id) else {
+                    return;
+                };
+                let editor_version = tab.editor.read(cx).version();
+                let editor = tab.editor.clone();
+                let Some(note) = tab.note.as_mut().filter(|note| note.path == path && !note.saving) else {
+                    return;
+                };
+                // A note removed elsewhere stays open with its text, to be saved again.
+                let Ok(file) = result else {
+                    return;
+                };
+                if file.modified == note.modified {
+                    return;
+                }
+                if editor_version != note.saved_version {
+                    note.conflict = true;
+                    this.status = Some(conflict_message());
+                } else {
+                    let text = String::from_utf8_lossy(&file.bytes).into_owned();
+                    note.modified = file.modified;
+                    note.saved_version = editor.update(cx, |editor, cx| {
+                        editor.reset(&text, true, cx);
+                        editor.version()
+                    });
+                }
+                cx.notify();
+            })
+            .detach();
+        }
+    }
+
+    /// Closes a tab, writing its unsaved edits first. A pane left with no tabs goes,
+    /// unless it is the last, which gets an empty tab.
+    pub(super) fn close_tab(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab(id)
+            && let Some(note) = tab.note.as_ref()
+            && tab.editor.read(cx).version() != note.saved_version
+            && !note.saving
+        {
+            let (path, bytes) = (note.path.clone(), tab.editor.read(cx).text().as_bytes().to_vec());
+            let expected = (!note.conflict).then_some(note.modified);
+            let write = path.clone();
+            self.run(cx, move |fs| fs.write(&write, &bytes, expected), move |this, result, cx| {
+                if let Err(error) = result {
+                    this.status = Some(format!("Could not save {path} when its tab closed: {error}"));
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        self.drop_tab(id, window, cx);
+    }
+
+    /// Takes a tab away without saving it.
+    pub(super) fn drop_tab(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane_index) = self.panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == id)) else {
+            return;
+        };
+        let pane = &mut self.panes[pane_index];
+        let index = pane.tabs.iter().position(|tab| tab.id == id).expect("found above");
+        pane.tabs.remove(index);
+        if index < pane.active || pane.active >= pane.tabs.len() {
+            pane.active = pane.active.saturating_sub(1);
+        }
+        if pane.tabs.is_empty() {
+            if self.panes.len() > 1 {
+                self.panes.remove(pane_index);
+                if self.pane >= pane_index {
+                    self.pane = self.pane.saturating_sub(1);
+                }
+            } else {
+                let tab = self.make_tab(window, cx);
+                self.panes[pane_index].tabs.push(tab);
+                self.panes[pane_index].active = 0;
+            }
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// Closes the tab of a note that left the vault, or empties it when it is the only
+    /// tab left.
+    pub(super) fn forget_tab(&mut self, id: usize, cx: &mut Context<Self>) {
+        let only = self.panes.len() == 1 && self.panes[0].tabs.len() == 1;
+        if only {
+            if let Some(tab) = self.tab_mut(id) {
+                tab.note = None;
+                tab.save_task = None;
+                tab.editor.update(cx, |editor, cx| editor.reset("", false, cx));
+            }
+        } else if let Some(pane_index) = self.panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == id)) {
+            let pane = &mut self.panes[pane_index];
+            let index = pane.tabs.iter().position(|tab| tab.id == id).expect("found above");
+            pane.tabs.remove(index);
+            if index < pane.active || pane.active >= pane.tabs.len() {
+                pane.active = pane.active.saturating_sub(1);
+            }
+            if pane.tabs.is_empty() {
+                self.panes.remove(pane_index);
+                if self.pane >= pane_index {
+                    self.pane = self.pane.saturating_sub(1);
+                }
+            }
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    pub(super) fn go_back(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.active_tab().map(|tab| tab.id) else {
+            return;
+        };
+        let tab = self.tab_mut(id).expect("active");
+        let target = if forward { tab.forward.pop() } else { tab.back.pop() };
+        let Some(target) = target else {
+            return;
+        };
+        if let Some(current) = tab.path().map(str::to_string) {
+            if forward { tab.back.push(current) } else { tab.forward.push(current) }
+        }
+        self.load(id, target, false, cx);
+    }
+
+    pub(super) fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) {
+        let pane = &mut self.panes[self.pane];
+        let count = pane.tabs.len() as isize;
+        pane.active = (pane.active as isize + step).rem_euclid(count) as usize;
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// Opens a pane to the right of the focused one, showing the same note.
+    pub(super) fn split_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.active_note().map(|note| note.path.clone());
+        let tab = self.make_tab(window, cx);
+        let id = tab.id;
+        self.panes.insert(self.pane + 1, Pane { tabs: vec![tab], active: 0 });
+        self.pane += 1;
+        if let Some(path) = path {
+            self.load(id, path, false, cx);
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    fn render_tab_bar(&self, pane_index: usize, pane: &Pane, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = pane_index == self.pane;
+        let tabs: Vec<_> = pane
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let active = index == pane.active;
+                let id = tab.id;
+                let unsaved = tab.unsaved(cx);
+                div()
+                    .id(("tab", id))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .max_w(px(200.))
+                    .h_full()
+                    .border_r_1()
+                    .border_color(color(theme::BORDER))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .bg(color(if active { theme::BACKGROUND } else { theme::PANEL }))
+                    .text_color(color(if active && focused { theme::TEXT } else { theme::MUTED }))
+                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(tab.title()))
+                    .child(
+                        div()
+                            .id(("close-tab", id))
+                            .w(px(16.))
+                            .flex()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .hover(|style| style.bg(color(theme::BORDER)))
+                            .child(if unsaved { "\u{25cf}" } else { "\u{00d7}" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(id, window, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.pane = pane_index;
+                        this.panes[pane_index].active = index;
+                        this.refocus = true;
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_tab(id, window, cx)),
+                    )
+            })
+            .collect();
+        div()
+            .id(("tab-bar", pane_index))
+            .flex()
+            .flex_row()
+            .flex_none()
+            .h(px(32.))
+            .overflow_x_scroll()
+            .bg(color(theme::PANEL))
+            .border_b_1()
+            .border_color(color(theme::BORDER))
+            .children(tabs)
+            .child(
+                div()
+                    .id(("new-tab", pane_index))
+                    .px(px(10.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(color(theme::MUTED))
+                    .hover(|style| style.text_color(color(theme::TEXT)))
+                    .child("+")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pane = pane_index;
+                        this.add_tab(window, cx);
+                    })),
+            )
+    }
+
+    /// A tab's note, or, while it has none, what to do: an editor with no note behind
+    /// it would take typing that is saved nowhere.
+    fn render_tab_body(&self, tab: Option<&Tab>) -> AnyElement {
+        if let Some(tab) = tab.filter(|tab| tab.note.is_some()) {
+            return tab.editor.clone().into_any_element();
+        }
+        let prompt = if self.fs.is_none() || tab.is_some_and(|tab| tab.opening.is_some()) {
+            "Opening...".to_string()
+        } else {
+            format!("Open a note from the sidebar, or press {PRIMARY}+N to create one.")
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.))
+            .text_color(color(theme::MUTED))
+            .child(prompt)
+            .into_any_element()
+    }
+
+    pub(super) fn render_panes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panes: Vec<_> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| {
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .when(index > 0, |style| style.border_l_1().border_color(color(theme::BORDER)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            if this.pane != index {
+                                this.pane = index;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(self.render_tab_bar(index, pane, cx))
+                    .child(div().flex_1().overflow_hidden().child(self.render_tab_body(pane.tabs.get(pane.active))))
+            })
+            .collect();
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_row()
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _: &MouseDownEvent, _, cx| this.go_back(false, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _: &MouseDownEvent, _, cx| this.go_back(true, cx)),
+            )
+            .children(panes)
+    }
+
+    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = self.active_tab().filter(|tab| tab.note.is_some()).map(|tab| {
+            let text = tab.editor.read(cx).text();
+            let words = word_count(text);
+            let characters = text.chars().filter(|c| !c.is_whitespace()).count();
+            format!("{words} words  {characters} characters")
+        });
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .justify_between()
+            .gap(px(16.))
+            .px(px(12.))
+            .py(px(3.))
+            .text_size(px(12.))
+            .bg(color(theme::PANEL))
+            .border_t_1()
+            .border_color(color(theme::BORDER))
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(color(theme::ERROR))
+                    .child(self.status.clone().unwrap_or_default()),
+            )
+            .child(div().flex_none().text_color(color(theme::MUTED)).child(counts.unwrap_or_default()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_count;
+
+    #[test]
+    fn counts_words_and_each_cjk_character() {
+        assert_eq!(word_count("Hello, world! It's fine."), 4);
+        assert_eq!(word_count("\u{65e5}\u{672c}\u{8a9e} and text"), 5);
+        assert_eq!(word_count(""), 0);
+    }
+}

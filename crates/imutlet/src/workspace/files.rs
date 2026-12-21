@@ -79,9 +79,11 @@ pub(super) enum Overlay {
     Confirm(ConfirmDelete),
 }
 
-/// What a note being moved or renamed carries along: its unsaved text, written to its
-/// old path before the move, and the version that text is.
+/// A tab whose note is moving: out of autosave meanwhile, with its unsaved text,
+/// which is written to the old path before the move.
 pub(super) struct HeldNote {
+    id: usize,
+    path: String,
     unsaved: Option<Vec<u8>>,
     version: u64,
     modified: i64,
@@ -256,7 +258,9 @@ impl Workspace {
                 this.overlay = None;
                 this.index_file(path.clone());
                 this.reveal(&path, cx);
-                this.open(path, cx);
+                if let Some(id) = this.active_tab().map(|tab| tab.id) {
+                    this.load(id, path, true, cx);
+                }
             }
             Err(error) => this.prompt_failed(error.to_string(), cx),
         })
@@ -284,57 +288,73 @@ impl Workspace {
         .detach();
     }
 
-    /// Takes the open note out of autosave while it moves, if it is `path` or inside
-    /// it. Refused while a save of it is under way, which would write to the old path.
-    fn hold_note(&mut self, path: &str, cx: &mut Context<Self>) -> Result<Option<HeldNote>, String> {
-        let version = self.editor.read(cx).version();
-        let text = self.editor.read(cx).text().as_bytes().to_vec();
-        let Some(note) = self.note.as_mut().filter(|note| inside(&note.path, path)) else {
-            return Ok(None);
-        };
-        if note.saving {
-            return Err("The note is being saved. Try again in a moment.".into());
+    /// Takes the tabs of notes at `path` or inside it out of autosave while they move.
+    /// Refused while one of them is being saved, which would write to the old path.
+    fn hold_notes(&mut self, path: &str, cx: &mut Context<Self>) -> Result<Vec<HeldNote>, String> {
+        let ids: Vec<usize> =
+            self.tabs().filter(|tab| tab.path().is_some_and(|note| inside(note, path))).map(|tab| tab.id).collect();
+        if ids.iter().any(|id| self.tab(*id).and_then(|tab| tab.note.as_ref()).is_some_and(|note| note.saving)) {
+            return Err("A note is being saved. Try again in a moment.".into());
         }
-        note.saving = true;
-        self.save_task = None;
-        let unsaved = (version != note.saved_version && !note.conflict).then_some(text);
-        Ok(Some(HeldNote { unsaved, version, modified: note.modified }))
+        let mut held = Vec::new();
+        for id in ids {
+            let tab = self.tab_mut(id).expect("listed above");
+            let version = tab.editor.read(cx).version();
+            let text = tab.editor.read(cx).text().as_bytes().to_vec();
+            tab.save_task = None;
+            let note = tab.note.as_mut().expect("listed above");
+            note.saving = true;
+            let unsaved = (version != note.saved_version && !note.conflict).then_some(text);
+            held.push(HeldNote { id, path: note.path.clone(), unsaved, version, modified: note.modified });
+        }
+        Ok(held)
     }
 
-    fn release_note(&mut self) {
-        if let Some(note) = self.note.as_mut() {
-            note.saving = false;
+    fn release_notes(&mut self, held: &[HeldNote]) {
+        for held in held {
+            if let Some(note) = self.tab_mut(held.id).and_then(|tab| tab.note.as_mut()) {
+                note.saving = false;
+            }
         }
     }
 
-    /// Renames or moves a file or folder, with the open note following it.
+    /// Renames or moves a file or folder, with the tabs of its notes following it.
     pub(super) fn move_path(&mut self, from: String, to: String, cx: &mut Context<Self>) {
-        let held = match self.hold_note(&from, cx) {
+        let held = match self.hold_notes(&from, cx) {
             Ok(held) => held,
             Err(error) => return self.prompt_failed(error, cx),
         };
-        let note_path = self.note.as_ref().map(|note| note.path.clone());
         let (source, target) = (from.clone(), to.clone());
-        let unsaved = held.as_ref().and_then(|held| held.unsaved.clone().map(|bytes| (bytes, held.modified)));
-        let job = move |fs: &dyn Fs| -> Result<Option<i64>, Error> {
+        let unsaved: Vec<(String, Vec<u8>, i64)> = held
+            .iter()
+            .filter_map(|held| Some((held.path.clone(), held.unsaved.clone()?, held.modified)))
+            .collect();
+        let job = move |fs: &dyn Fs| -> Result<Vec<(String, i64)>, Error> {
             if fs.stat(&target)?.is_some() {
                 return Err(Error::Io(format!("{target} already exists")));
             }
-            let written = match (unsaved, note_path) {
-                (Some((bytes, modified)), Some(note_path)) => Some(fs.write(&note_path, &bytes, Some(modified))?),
-                _ => None,
-            };
+            let mut written: Vec<(String, i64)> = Vec::new();
+            for (path, bytes, modified) in unsaved {
+                if !written.iter().any(|(done, _)| *done == path) {
+                    let modified = fs.write(&path, &bytes, Some(modified))?;
+                    written.push((path, modified));
+                }
+            }
             fs.rename(&source, &target)?;
             Ok(written)
         };
         self.run(cx, job, move |this, result, cx| {
-            this.release_note();
+            this.release_notes(&held);
             match result {
                 Ok(written) => {
-                    if let (Some(held), Some(note)) = (&held, this.note.as_mut()) {
-                        if let Some(modified) = written {
-                            note.modified = modified;
-                            note.saved_version = held.version;
+                    for (path, modified) in &written {
+                        for tab in this.tabs_mut().filter(|tab| tab.path() == Some(path.as_str())) {
+                            let held = held.iter().find(|held| held.id == tab.id && held.unsaved.is_some());
+                            let note = tab.note.as_mut().expect("has a path");
+                            note.modified = *modified;
+                            if let Some(held) = held {
+                                note.saved_version = held.version;
+                            }
                         }
                     }
                     this.overlay = None;
@@ -342,8 +362,10 @@ impl Workspace {
                     this.moved(&from, &to, cx);
                     this.relink(from.clone(), to.clone(), before, cx);
                     this.refocus = true;
-                    if this.editor.read(cx).version() != this.note.as_ref().map_or(0, |note| note.saved_version) {
-                        this.schedule_save(cx);
+                    for held in &held {
+                        if this.tab(held.id).is_some_and(|tab| tab.unsaved(cx)) {
+                            this.schedule_save(held.id, cx);
+                        }
                     }
                 }
                 Err(error) => this.prompt_failed(format!("Could not move {from}: {error}"), cx),
@@ -368,7 +390,7 @@ impl Workspace {
     }
 
     fn delete(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let held = match self.hold_note(&path, cx) {
+        let held = match self.hold_notes(&path, cx) {
             Ok(held) => held,
             Err(error) => {
                 self.overlay = None;
@@ -386,11 +408,11 @@ impl Workspace {
         };
         self.overlay = None;
         self.run(cx, job, move |this, result, cx| {
-            this.release_note();
+            this.release_notes(&held);
             match result {
                 Ok(_) => {
-                    if held.is_some() {
-                        this.close_note(cx);
+                    for held in &held {
+                        this.forget_tab(held.id, cx);
                     }
                     this.forget(&path, cx);
                     this.refocus = true;
@@ -425,8 +447,16 @@ impl Workspace {
             self.expanded.insert(format!("{to}{}", &path[from.len()..]));
         }
         self.listings.retain(|dir, _| !inside(dir, from));
-        if let Some(note) = self.note.as_mut().filter(|note| inside(&note.path, from)) {
-            note.path = format!("{to}{}", &note.path[from.len()..]);
+        let follow = |path: &mut String| {
+            if inside(path, from) {
+                *path = format!("{to}{}", &path[from.len()..]);
+            }
+        };
+        for tab in self.tabs_mut() {
+            if let Some(note) = tab.note.as_mut() {
+                follow(&mut note.path);
+            }
+            tab.back.iter_mut().chain(tab.forward.iter_mut()).chain(tab.opening.as_mut()).for_each(follow);
         }
         self.reveal(to, cx);
         let reload: Vec<String> = self.expanded.iter().filter(|path| inside(path, to)).cloned().collect();

@@ -12,21 +12,26 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, MouseButton,
-    SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
+    App, ClickEvent, Context, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, MouseButton, MouseDownEvent,
+    SharedString, Task, Window, actions, div, prelude::*, px,
 };
 use imutlet_remote::{Entry, Error, Fs, LocalFs, SshOptions, SshTarget, connect_ssh};
 
-use crate::editor::{Editor, EditorEvent, ImageState, primary};
+use crate::editor::{ImageState, primary};
 use crate::theme::{self, color};
 use crate::ui::text_input::{Cancel, Confirm};
 
 mod files;
 mod links;
+mod tabs;
 
 use files::{DragPreview, DraggedEntry, FileAction, Overlay};
+use tabs::{OpenIn, Pane};
 
-actions!(workspace, [Save, NewNote, RenameNote]);
+actions!(
+    workspace,
+    [Save, NewNote, RenameNote, NewTab, CloseTab, NextTab, PreviousTab, GoBack, GoForward, SplitRight]
+);
 
 /// Where deleted files go: a trash folder inside the vault.
 const TRASH: &str = ".trash";
@@ -45,6 +50,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("s"), Save, None),
         KeyBinding::new(primary!("n"), NewNote, None),
         KeyBinding::new("f2", RenameNote, None),
+        KeyBinding::new(primary!("t"), NewTab, None),
+        KeyBinding::new(primary!("w"), CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new(primary!("alt-left"), GoBack, None),
+        KeyBinding::new(primary!("alt-right"), GoForward, None),
+        KeyBinding::new(primary!("\\"), SplitRight, None),
         KeyBinding::new("enter", Confirm, Some("Dialog")),
         KeyBinding::new("escape", Cancel, Some("Dialog")),
     ]);
@@ -195,17 +207,6 @@ fn walk(fs: &dyn Fs) -> Vec<String> {
     files
 }
 
-struct OpenNote {
-    path: String,
-    /// The modification time of the version on disk this one is based on.
-    modified: i64,
-    /// The editor's version that is on disk.
-    saved_version: u64,
-    saving: bool,
-    /// The file changed elsewhere while it had unsaved edits here.
-    conflict: bool,
-}
-
 struct Row {
     path: String,
     name: String,
@@ -230,21 +231,18 @@ pub struct Workspace {
     /// Every file of the vault by its name, for links and embeds that name a file
     /// wherever it is (`[[Note]]`, `![[image.png]]`).
     index: HashMap<String, Vec<String>>,
-    note: Option<OpenNote>,
-    editor: Entity<Editor>,
-    save_task: Option<Task<()>>,
+    /// The note area: panes side by side, each with tabs.
+    panes: Vec<Pane>,
+    /// The pane that takes what is opened.
+    pane: usize,
+    next_tab: usize,
     _tasks: Vec<Task<()>>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(location: Location, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| Editor::new("", cx));
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let subscription = cx.subscribe_in(&editor, window, |this, _, event: &EditorEvent, window, cx| {
-            this.on_editor_event(event, window, cx)
-        });
 
         let label = location.label();
         let (changes_tx, mut changes) = mpsc::unbounded::<Vec<String>>();
@@ -269,7 +267,7 @@ impl Workspace {
             }
         });
 
-        Self {
+        let mut workspace = Self {
             focus_handle,
             refocus: false,
             overlay: None,
@@ -279,12 +277,14 @@ impl Workspace {
             listings: HashMap::new(),
             expanded: HashSet::new(),
             index: HashMap::new(),
-            note: None,
-            editor,
-            save_task: None,
+            panes: Vec::new(),
+            pane: 0,
+            next_tab: 0,
             _tasks: vec![connected],
-            _subscriptions: vec![subscription],
-        }
+        };
+        let tab = workspace.make_tab(window, cx);
+        workspace.panes.push(Pane { tabs: vec![tab], active: 0 });
+        workspace
     }
 
     fn connected(
@@ -313,8 +313,10 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        if let Some(path) = initial {
-            self.open(path, cx);
+        if let Some(path) = initial
+            && let Some(id) = self.active_tab().map(|tab| tab.id)
+        {
+            self.load(id, path, false, cx);
         }
         cx.notify();
         true
@@ -356,177 +358,12 @@ impl Workspace {
         .detach();
     }
 
-    pub fn open(&mut self, path: String, cx: &mut Context<Self>) {
-        self.save(false, cx);
-        let read = path.clone();
-        self.run(cx, move |fs| fs.read(&read), move |this, result, cx| {
-            match result {
-                Ok(file) => {
-                    let text = String::from_utf8_lossy(&file.bytes).into_owned();
-                    let version = this.editor.update(cx, |editor, cx| {
-                        editor.reset(&text, false, cx);
-                        editor.version()
-                    });
-                    this.refocus = true;
-                    this.note = Some(OpenNote {
-                        path,
-                        modified: file.modified,
-                        saved_version: version,
-                        saving: false,
-                        conflict: false,
-                    });
-                    this.status = None;
-                }
-                Err(error) => this.status = Some(format!("Could not open {path}: {error}")),
-            }
-            cx.notify();
-        })
-        .detach();
-    }
-
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self.save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(AUTOSAVE_DELAY).await;
-            this.update(cx, |this, cx| this.save(false, cx)).ok();
-        }));
-    }
-
-    /// Writes the note if it has unsaved edits. Unless `force`, the write is refused
-    /// when the file changed on disk since it was read.
-    fn save(&mut self, force: bool, cx: &mut Context<Self>) {
-        let editor = self.editor.read(cx);
-        let version = editor.version();
-        let Some(note) = self.note.as_mut() else {
-            return;
-        };
-        if note.saving || (!force && (note.conflict || version == note.saved_version)) {
-            return;
-        }
-        note.saving = true;
-        let path = note.path.clone();
-        let bytes = editor.text().as_bytes().to_vec();
-        let expected = (!force).then_some(note.modified);
-        let write = path.clone();
-        self.run(cx, move |fs| fs.write(&write, &bytes, expected), move |this, result, cx| {
-            let Some(note) = this.note.as_mut().filter(|note| note.path == path) else {
-                return;
-            };
-            note.saving = false;
-            match result {
-                Ok(modified) => {
-                    note.modified = modified;
-                    note.saved_version = version;
-                    note.conflict = false;
-                    this.status = None;
-                    if this.editor.read(cx).version() != version {
-                        this.schedule_save(cx);
-                    }
-                }
-                Err(Error::Conflict { .. }) => {
-                    note.conflict = true;
-                    this.status = Some(conflict_message());
-                }
-                Err(error) => this.status = Some(format!("Could not save {path}: {error}")),
-            }
-            cx.notify();
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn index_file(&mut self, path: String) {
         let name = path.rsplit('/').next().unwrap_or_default().to_string();
         let paths = self.index.entry(name).or_default();
         if !paths.contains(&path) {
             paths.push(path);
         }
-    }
-
-    /// The vault path a link or embed in the open note points at.
-    fn resolve(&self, target: &str, wiki: bool) -> String {
-        resolve_in(&self.index, self.note.as_ref().map_or("", |note| parent(&note.path)), target, wiki)
-    }
-
-    fn on_editor_event(&mut self, event: &EditorEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event {
-            EditorEvent::Changed => {
-                self.schedule_save(cx);
-                cx.notify();
-            }
-            EditorEvent::OpenLink { target, wiki } => self.open_link(target, *wiki, cx),
-            EditorEvent::NeedImage { source, wiki } => self.load_image(source.clone(), *wiki, cx),
-            EditorEvent::PasteImage(image) => self.paste_image(image, window, cx),
-        }
-    }
-
-    /// Stores a pasted image next to the open note and embeds it where the cursor is.
-    fn paste_image(&mut self, image: &Image, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(note) = self.note.as_ref() else {
-            self.status = Some("Open a note to paste an image into.".into());
-            cx.notify();
-            return;
-        };
-        let dir = parent(&note.path).to_string();
-        let (stamp, extension) = (timestamp(), image.format().extension());
-        let mut name = format!("Pasted image {stamp}.{extension}");
-        let mut number = 1;
-        while self.index.contains_key(&name) {
-            name = format!("Pasted image {stamp} {number}.{extension}");
-            number += 1;
-        }
-        let path = join(&dir, &name);
-        let bytes = image.bytes().to_vec();
-        let state = image_state(&name, bytes.clone());
-        self.index_file(path.clone());
-        self.editor.update(cx, |editor, cx| {
-            editor.set_image(&name, state, cx);
-            editor.insert(&format!("![[{name}]]"), window, cx);
-        });
-        let write = path.clone();
-        self.run(cx, move |fs| fs.write(&write, &bytes, None), move |this, result, cx| {
-            if let Err(error) = result {
-                this.status = Some(format!("Could not save the pasted image {path}: {error}"));
-                cx.notify();
-            }
-        })
-        .detach();
-    }
-
-    fn load_image(&mut self, source: String, wiki: bool, cx: &mut Context<Self>) {
-        if source.contains("://") || source.starts_with("data:") {
-            let state = ImageState::Failed("images from the web are not loaded".into());
-            self.editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
-            return;
-        }
-        let note = self.note.as_ref().map(|note| note.path.clone());
-        let path = self.resolve(&source, wiki);
-        self.run(cx, move |fs| fs.read(&path).map(|file| image_state(&path, file.bytes)), move |this, result, cx| {
-            // The note changed meanwhile: the source may mean another file there.
-            if this.note.as_ref().map(|note| &note.path) != note.as_ref() {
-                return;
-            }
-            let state = result.unwrap_or_else(|error| ImageState::Failed(error.to_string()));
-            this.editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
-        })
-        .detach();
-    }
-
-    fn open_link(&mut self, target: &str, wiki: bool, cx: &mut Context<Self>) {
-        if target.contains("://") || target.starts_with("mailto:") {
-            cx.open_url(target);
-            return;
-        }
-        let target = target.split('#').next().unwrap_or_default();
-        if target.is_empty() {
-            return;
-        }
-        let name = if target.rsplit('/').next().is_some_and(|name| name.contains('.')) {
-            target.to_string()
-        } else {
-            format!("{target}.md")
-        };
-        let path = self.resolve(&name, wiki);
-        self.open(path, cx);
     }
 
     fn on_changed(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
@@ -538,61 +375,21 @@ impl Workspace {
         for dir in dirs {
             self.load_dir(dir, cx);
         }
-        let Some(note) = self.note.as_ref().filter(|note| !note.saving && paths.contains(&note.path)) else {
-            return;
-        };
-        let path = note.path.clone();
-        let read = path.clone();
-        self.run(cx, move |fs| fs.read(&read), move |this, result, cx| {
-            let editor_version = this.editor.read(cx).version();
-            let Some(note) = this.note.as_mut().filter(|note| note.path == path && !note.saving) else {
-                return;
-            };
-            // A note removed elsewhere stays open with its text, to be saved again.
-            let Ok(file) = result else {
-                return;
-            };
-            if file.modified == note.modified {
-                return;
-            }
-            if editor_version != note.saved_version {
-                note.conflict = true;
-                this.status = Some(conflict_message());
-            } else {
-                let text = String::from_utf8_lossy(&file.bytes).into_owned();
-                note.modified = file.modified;
-                note.saved_version = this.editor.update(cx, |editor, cx| {
-                    editor.reset(&text, true, cx);
-                    editor.version()
-                });
-            }
-            cx.notify();
-        })
-        .detach();
+        self.reload_changed(&paths, cx);
     }
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = self.note.as_ref().map_or("", |note| parent(&note.path)).to_string();
+        let dir = self.active_note().map_or("", |note| parent(&note.path)).to_string();
         self.start(FileAction::NewNote { dir }, window, cx);
     }
 
     /// Gives the keyboard back to the note, or to the workspace when none is open.
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refocus = false;
-        if self.note.is_some() {
-            window.focus(&self.editor.focus_handle(cx), cx);
-        } else {
-            window.focus(&self.focus_handle, cx);
+        match self.active_tab().filter(|tab| tab.note.is_some()) {
+            Some(tab) => window.focus(&tab.editor.focus_handle(cx), cx),
+            None => window.focus(&self.focus_handle, cx),
         }
-    }
-
-    /// Closes the open note, as when it was deleted.
-    fn close_note(&mut self, cx: &mut Context<Self>) {
-        self.note = None;
-        self.save_task = None;
-        self.editor.update(cx, |editor, cx| editor.reset("", false, cx));
-        self.refocus = true;
-        cx.notify();
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -615,7 +412,7 @@ impl Workspace {
         }
     }
 
-    fn activate(&mut self, path: &str, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate(&mut self, path: &str, is_dir: bool, open_in: OpenIn, window: &mut Window, cx: &mut Context<Self>) {
         if is_dir {
             if !self.expanded.remove(path) {
                 self.expanded.insert(path.to_string());
@@ -625,13 +422,12 @@ impl Workspace {
             }
             cx.notify();
         } else if path.ends_with(".md") {
-            self.open(path.to_string(), cx);
-            window.focus(&self.editor.focus_handle(cx), cx);
+            self.open(path.to_string(), open_in, window, cx);
         }
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.note.as_ref().map(|note| note.path.as_str());
+        let open = self.active_note().map(|note| note.path.as_str());
         let rows = self.rows().into_iter().map(|row| {
             let selected = open == Some(row.path.as_str());
             let expanded = self.expanded.contains(&row.path);
@@ -667,7 +463,16 @@ impl Workspace {
                     cx.stop_propagation();
                     this.drop_into(entry, &dir, cx)
                 }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.activate(&path, is_dir, window, cx)))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    let open_in = if event.modifiers().secondary(cx) { OpenIn::NewTab } else { OpenIn::Current };
+                    this.activate(&path, is_dir, open_in, window, cx)
+                }))
+                .on_mouse_down(MouseButton::Middle, {
+                    let path = row.path.clone();
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        this.activate(&path, is_dir, OpenIn::NewTab, window, cx)
+                    })
+                })
         });
         let rows: Vec<_> = rows.collect();
         div()
@@ -740,42 +545,16 @@ fn header_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::
         .child(label)
 }
 
-impl Workspace {
-    /// The note being edited, or, while there is none, what to do; an editor with no
-    /// note behind it would take typing that is saved nowhere.
-    fn render_body(&self) -> AnyElement {
-        if self.note.is_some() {
-            return self.editor.clone().into_any_element();
-        }
-        let prompt = if self.fs.is_none() {
-            "Opening...".to_string()
-        } else {
-            format!("Open a note from the sidebar, or press {PRIMARY}+N to create one.")
-        };
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(14.))
-            .text_color(color(theme::MUTED))
-            .child(prompt)
-            .into_any_element()
-    }
-}
-
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.refocus && self.overlay.is_none() {
             self.refocus = false;
-            let focus = if self.note.is_some() { self.editor.focus_handle(cx) } else { self.focus_handle.clone() };
+            let focus = match self.active_tab().filter(|tab| tab.note.is_some()) {
+                Some(tab) => tab.editor.focus_handle(cx),
+                None => self.focus_handle.clone(),
+            };
             cx.defer_in(window, move |_, window, cx| window.focus(&focus, cx));
         }
-        let unsaved = self
-            .note
-            .as_ref()
-            .is_some_and(|note| note.saving || self.editor.read(cx).version() != note.saved_version);
-        let title = self.note.as_ref().map_or(String::new(), |note| note.path.clone());
         div()
             .track_focus(&self.focus_handle)
             .relative()
@@ -786,41 +565,41 @@ impl Render for Workspace {
             .text_color(color(theme::TEXT))
             .font_family(theme::text_font().family)
             .on_action(cx.listener(|this, _: &Save, _, cx| {
-                let force = this.note.as_ref().is_some_and(|note| note.conflict);
-                this.save(force, cx);
+                if let Some(tab) = this.active_tab() {
+                    let (id, force) = (tab.id, tab.note.as_ref().is_some_and(|note| note.conflict));
+                    this.save(id, force, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_note(window, cx)))
             .on_action(cx.listener(|this, _: &RenameNote, window, cx| {
-                if let Some(note) = &this.note {
+                if let Some(note) = this.active_note() {
                     let path = note.path.clone();
                     this.start(FileAction::Rename { path, is_dir: false }, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.add_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if let Some(id) = this.active_tab().map(|tab| tab.id) {
+                    this.close_tab(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| this.cycle_tab(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle_tab(-1, cx)))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(false, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_back(true, cx)))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split_right(window, cx)))
             .child(self.render_sidebar(cx))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.))
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .px(px(16.))
-                            .py(px(6.))
-                            .text_size(px(12.))
-                            .border_b_1()
-                            .border_color(color(theme::BORDER))
-                            .child(
-                                div()
-                                    .text_color(color(theme::MUTED))
-                                    .child(format!("{title}{}", if unsaved { "  \u{25cf}" } else { "" })),
-                            )
-                            .children(self.status.clone().map(|status| div().text_color(color(theme::ERROR)).child(status))),
-                    )
-                    .child(div().flex_1().overflow_hidden().child(self.render_body())),
+                    .child(self.render_panes(cx))
+                    .child(self.render_status_bar(cx)),
             )
             .children(self.render_overlay(cx))
     }
