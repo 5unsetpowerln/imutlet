@@ -17,6 +17,8 @@ if [[ "${1:-}" == "--inside-xvfb" ]]; then
     sleep "$seconds"
     if [[ -n "${SCREENSHOT_KEYS:-}" ]]; then
         # shellcheck disable=SC2086
+        # Without a window manager, X gives the keyboard to the window under the pointer.
+        xdotool mousemove 640 400
         xdotool key --delay 50 $SCREENSHOT_KEYS
         sleep 1
     fi

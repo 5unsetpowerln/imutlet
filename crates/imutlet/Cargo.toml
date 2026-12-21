@@ -8,3 +8,6 @@ publish.workspace = true
 anyhow.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+imutlet_highlight = { path = "../highlight" }
+imutlet_markdown = { path = "../markdown" }
+imutlet_text = { path = "../text" }

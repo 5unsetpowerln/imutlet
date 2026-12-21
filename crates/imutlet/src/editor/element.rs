@@ -1,0 +1,632 @@
+//! Laying out and painting the editor.
+//!
+//! Every source line is its own block, shaped with its own font size (headings are
+//! larger, code is monospace), so it is shaped alone. Only the rows in view are
+//! shaped; the height of every row shaped once is kept by a key of what decides it
+//! (its text, kind, whether it is the cursor line, the wrap width), and the rest are
+//! estimated, which is enough to place the rows in view and to size the scroll range.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::{
+    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, InspectorElementId,
+    LayoutId, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style as LayoutStyle, TextAlign, TextRun,
+    UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size,
+};
+use imutlet_highlight::Token;
+use imutlet_markdown::{DisplayLine, LineInfo, LineKind, Style, TASK_OPEN, display_line};
+
+use super::Editor;
+use crate::theme::{self, color, color_alpha, mono_font, text_font, token_color};
+
+const PADDING_X: f32 = 40.;
+const PADDING_Y: f32 = 28.;
+const MAX_TEXT_WIDTH: f32 = 780.;
+const BASE_SIZE: f32 = 16.;
+const LINE_SPACING: f32 = 1.65;
+const CODE_SIZE: f32 = 14.;
+const CODE_INSET: f32 = 14.;
+const QUOTE_INDENT: f32 = 18.;
+/// How wide a selected line break is drawn.
+const NEWLINE_WIDTH: f32 = 7.;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowStyle {
+    font_size: Pixels,
+    pub line_height: Pixels,
+    mono: bool,
+    bold: bool,
+    color: u32,
+    pad_top: Pixels,
+    pad_bottom: Pixels,
+    code_background: bool,
+    /// From the left edge of the text column to where the text starts.
+    indent: Pixels,
+}
+
+fn row_style(info: &LineInfo, active: bool) -> RowStyle {
+    let base = RowStyle {
+        font_size: px(BASE_SIZE),
+        line_height: px(BASE_SIZE * LINE_SPACING),
+        mono: false,
+        bold: false,
+        color: theme::TEXT,
+        pad_top: px(0.),
+        pad_bottom: px(0.),
+        code_background: false,
+        indent: px(info.quote_depth as f32 * QUOTE_INDENT),
+    };
+    let heading = |scale: f32, pad: f32| RowStyle {
+        font_size: px(BASE_SIZE * scale),
+        line_height: px(BASE_SIZE * scale * 1.4),
+        bold: true,
+        color: theme::HEADING,
+        pad_top: px(pad),
+        pad_bottom: px(4.),
+        ..base
+    };
+    let code = RowStyle {
+        font_size: px(CODE_SIZE),
+        line_height: px(CODE_SIZE * 1.6),
+        mono: true,
+        code_background: true,
+        indent: base.indent + px(CODE_INSET),
+        ..base
+    };
+    match info.kind {
+        LineKind::Heading(1) => heading(1.9, 18.),
+        LineKind::Heading(2) => heading(1.55, 14.),
+        LineKind::Heading(3) => heading(1.3, 10.),
+        LineKind::Heading(4) => heading(1.15, 8.),
+        LineKind::Heading(_) => heading(1.0, 6.),
+        LineKind::Code => code,
+        LineKind::FenceOpen | LineKind::FenceClose if active => code,
+        // An inactive opening fence shows only the language, small; a closing one is a thin strip.
+        LineKind::FenceOpen => RowStyle { font_size: px(11.), line_height: px(22.), ..code },
+        LineKind::FenceClose => RowStyle { font_size: px(6.), line_height: px(8.), ..code },
+        LineKind::Frontmatter => RowStyle { color: theme::MUTED, ..code },
+        LineKind::Table => RowStyle { mono: true, font_size: px(CODE_SIZE), line_height: px(CODE_SIZE * 1.6), ..base },
+        LineKind::SetextUnderline if !active => RowStyle { font_size: px(4.), line_height: px(6.), ..base },
+        _ => base,
+    }
+}
+
+fn kind_code(kind: &LineKind) -> u8 {
+    match kind {
+        LineKind::Text => 0,
+        LineKind::Heading(level) => 10 + level,
+        LineKind::FenceOpen => 1,
+        LineKind::FenceClose => 2,
+        LineKind::Code => 3,
+        LineKind::Rule => 4,
+        LineKind::Table => 5,
+        LineKind::Frontmatter => 6,
+        LineKind::SetextUnderline => 7,
+    }
+}
+
+pub(super) struct LineLayout {
+    pub row: usize,
+    pub active: bool,
+    /// The vertical extent of the row's block, in window coordinates.
+    pub top: Pixels,
+    pub bottom: Pixels,
+    pub text_origin: Point<Pixels>,
+    pub style: RowStyle,
+    pub display: DisplayLine,
+    pub wrapped: WrappedLine,
+    kind: LineKind,
+    quote_depth: u8,
+    /// The language shown on an inactive opening fence.
+    label: Option<ShapedLine>,
+}
+
+impl LineLayout {
+    pub fn line_height(&self) -> Pixels {
+        self.style.line_height
+    }
+
+    fn text_height(&self) -> Pixels {
+        self.wrapped.size(self.style.line_height).height
+    }
+}
+
+pub(super) struct Layout {
+    pub bounds: Bounds<Pixels>,
+    pub text_left: Pixels,
+    pub text_width: Pixels,
+    pub lines: Vec<LineLayout>,
+    pub selection: Vec<Bounds<Pixels>>,
+    pub cursor: Option<Bounds<Pixels>>,
+}
+
+/// What lies under a point of the editor.
+pub(super) struct Hit {
+    pub offset: usize,
+    /// The source range of a task box drawn as a glyph, when the point is on it.
+    pub task: Option<Range<usize>>,
+    pub link: Option<(String, bool)>,
+}
+
+impl Editor {
+    fn row_key(&self, row: usize, active: bool, width: Pixels) -> u64 {
+        let info = &self.analysis.lines[row];
+        let mut hasher = DefaultHasher::new();
+        self.document.buffer().line(row).hash(&mut hasher);
+        (active, kind_code(&info.kind), info.quote_depth, info.images.len()).hash(&mut hasher);
+        f32::from(width).to_bits().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub(super) fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App) -> Rc<Layout> {
+        self.refresh_analysis();
+        let text_width = (bounds.size.width - px(2. * PADDING_X)).min(px(MAX_TEXT_WIDTH)).max(px(120.));
+        let text_left = bounds.left() + (bounds.size.width - text_width) / 2.;
+        let selection = self.document.selection();
+        let range = selection.range();
+        let buffer = self.document.buffer();
+        let head_row = buffer.row_for_offset(selection.head);
+        let active_rows = self
+            .analysis
+            .active_rows(buffer.row_for_offset(range.start)..=buffer.row_for_offset(range.end));
+        let row_count = buffer.line_count();
+
+        // Heights: measured where known, estimated elsewhere.
+        let keys: Vec<u64> = (0..row_count)
+            .map(|row| self.row_key(row, active_rows.contains(&row), text_width))
+            .collect();
+        let heights: Vec<Pixels> = (0..row_count)
+            .map(|row| {
+                self.heights.get(&keys[row]).copied().unwrap_or_else(|| {
+                    let style = row_style(&self.analysis.lines[row], active_rows.contains(&row));
+                    style.pad_top + style.line_height + style.pad_bottom
+                })
+            })
+            .collect();
+        let mut tops = Vec::with_capacity(row_count);
+        let mut total = px(PADDING_Y);
+        for height in &heights {
+            tops.push(total);
+            total += *height;
+        }
+        let content_height = total + px(PADDING_Y);
+        let viewport = bounds.size.height;
+
+        if self.autoscroll {
+            let margin = px(48.).min(viewport / 4.);
+            let row_top = tops[head_row];
+            let row_bottom = row_top + heights[head_row];
+            if row_top - margin < self.scroll_y {
+                self.scroll_y = row_top - margin;
+            } else if row_bottom + margin > self.scroll_y + viewport {
+                self.scroll_y = row_bottom + margin - viewport;
+            }
+            self.autoscroll = false;
+        }
+        let max_scroll = (content_height - viewport * 0.6).max(px(0.));
+        self.scroll_y = self.scroll_y.clamp(px(0.), max_scroll);
+
+        let first = (0..row_count)
+            .find(|&row| tops[row] + heights[row] > self.scroll_y)
+            .unwrap_or(row_count.saturating_sub(1));
+        let mut lines = Vec::new();
+        let mut y = bounds.top() + tops[first] - self.scroll_y;
+        for row in first..row_count {
+            if y > bounds.bottom() {
+                break;
+            }
+            let line = self.layout_row(row, active_rows.contains(&row), text_left, text_width, y, window);
+            y = line.bottom;
+            self.heights.insert(keys[row], line.bottom - line.top);
+            lines.push(line);
+        }
+        if self.heights.len() > 20_000 {
+            self.heights.clear();
+        }
+
+        let buffer = self.document.buffer();
+        let mut selection_rects = Vec::new();
+        let mut cursor = None;
+        for line in &lines {
+            let row_start = buffer.line_start(line.row);
+            let row_end = row_start + buffer.line(line.row).len();
+            let width = text_width - line.style.indent;
+            if !range.is_empty() && range.start <= row_end && range.end > row_start {
+                let start = line.display.display_offset(range.start.max(row_start) - row_start);
+                let end = line.display.display_offset(range.end.min(row_end) - row_start);
+                let rects = range_rects(&line.wrapped, start, end, line.line_height(), range.end > row_end, width);
+                selection_rects.extend(rects.into_iter().map(|rect| rect + line.text_origin));
+            }
+            if line.row == head_row {
+                let index = line.display.display_offset(selection.head - row_start);
+                if let Some(position) = line.wrapped.position_for_index(index, line.line_height()) {
+                    let origin = line.text_origin + position;
+                    cursor = Some(Bounds::new(origin, size(px(2.), line.line_height())));
+                }
+            }
+        }
+
+        Rc::new(Layout { bounds, text_left, text_width, lines, selection: selection_rects, cursor })
+    }
+
+    fn layout_row(
+        &self,
+        row: usize,
+        active: bool,
+        text_left: Pixels,
+        text_width: Pixels,
+        top: Pixels,
+        window: &mut Window,
+    ) -> LineLayout {
+        let info = &self.analysis.lines[row];
+        let style = row_style(info, active);
+        let display = display_line(self.document.buffer().line(row), info, active);
+        let runs = self.runs(row, &display, &style, active);
+        let wrap_width = (text_width - style.indent - if style.code_background { px(CODE_INSET) } else { px(0.) }).max(px(40.));
+        let wrapped = window
+            .text_system()
+            .shape_text(SharedString::from(display.text.clone()), style.font_size, &runs, Some(wrap_width), None)
+            .ok()
+            .and_then(|lines| lines.into_iter().next())
+            .unwrap_or_default();
+        let label = (info.kind == LineKind::FenceOpen && !active).then(|| {
+            let language = info
+                .code_block
+                .and_then(|block| self.analysis.code_blocks[block].language.clone())
+                .unwrap_or_else(|| "code".to_string());
+            let run = TextRun {
+                len: language.len(),
+                font: mono_font(),
+                color: color(theme::MUTED),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_line(language.into(), px(11.), &[run], None)
+        });
+        let text_origin = point(text_left + style.indent, top + style.pad_top);
+        let mut line = LineLayout {
+            row,
+            active,
+            top,
+            bottom: top,
+            text_origin,
+            style,
+            display,
+            wrapped,
+            kind: info.kind.clone(),
+            quote_depth: info.quote_depth,
+            label,
+        };
+        line.bottom = text_origin.y + line.text_height() + style.pad_bottom;
+        line
+    }
+
+    /// The text runs of a row: the styles of its display line, split further by code
+    /// tokens and by the text an input method is composing.
+    fn runs(&self, row: usize, display: &DisplayLine, style: &RowStyle, active: bool) -> Vec<TextRun> {
+        let info = &self.analysis.lines[row];
+        let buffer = self.document.buffer();
+        let row_start = buffer.line_start(row);
+        let row_len = buffer.line(row).len();
+        let done = !active && info.task.as_ref().is_some_and(|task| task.checked);
+
+        let mut tokens: Vec<(Range<usize>, Token)> = Vec::new();
+        if info.kind == LineKind::Code
+            && let Some(block) = info.code_block
+            && let Some(block_tokens) = self.block_tokens.get(block)
+        {
+            let offset = row_start - self.analysis.code_blocks[block].content.start;
+            for (range, token) in block_tokens.iter() {
+                if range.end > offset && range.start < offset + row_len {
+                    let start = range.start.max(offset) - offset;
+                    let end = range.end.min(offset + row_len) - offset;
+                    tokens.push((start..end, *token));
+                }
+            }
+        }
+        let marked = self
+            .marked
+            .as_ref()
+            .filter(|_| display.is_identity())
+            .filter(|marked| marked.start >= row_start && marked.end <= row_start + row_len)
+            .map(|marked| marked.start - row_start..marked.end - row_start);
+
+        let mut boundaries = vec![0, display.text.len()];
+        let mut offset = 0;
+        for (len, _) in &display.runs {
+            offset += len;
+            boundaries.push(offset);
+        }
+        for (range, _) in &tokens {
+            boundaries.extend([range.start, range.end]);
+        }
+        if let Some(marked) = &marked {
+            boundaries.extend([marked.start, marked.end]);
+        }
+        boundaries.retain(|&b| b <= display.text.len());
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let style_at = |position: usize| {
+            let mut offset = 0;
+            for (len, style) in &display.runs {
+                if position < offset + len {
+                    return *style;
+                }
+                offset += len;
+            }
+            Style::PLAIN
+        };
+        let text = text_font();
+        let mono = mono_font();
+        boundaries
+            .windows(2)
+            .map(|window| {
+                let (start, end) = (window[0], window[1]);
+                let span = style_at(start);
+                let token = tokens.iter().find(|(range, _)| range.start <= start && end <= range.end).map(|(_, t)| *t);
+                let is_marked = marked.as_ref().is_some_and(|m| m.start <= start && end <= m.end);
+                let mut font = if style.mono || span.contains(Style::CODE) || span.contains(Style::MATH) || span.contains(Style::HTML) {
+                    mono.clone()
+                } else {
+                    text.clone()
+                };
+                if style.bold || span.contains(Style::BOLD) {
+                    font = font.bold();
+                }
+                if span.contains(Style::ITALIC) {
+                    font = font.italic();
+                }
+                let mut hex = style.color;
+                if span.contains(Style::QUOTE) {
+                    hex = theme::QUOTE_TEXT;
+                }
+                if span.contains(Style::CODE) && !style.code_background {
+                    hex = theme::INLINE_CODE;
+                }
+                if span.contains(Style::LINK) {
+                    hex = theme::LINK;
+                }
+                if span.contains(Style::TAG) {
+                    hex = theme::TAG;
+                }
+                if span.contains(Style::LIST_MARKER) {
+                    hex = theme::ACCENT;
+                }
+                if done && !span.contains(Style::LIST_MARKER) {
+                    hex = theme::MUTED;
+                }
+                if span.contains(Style::MARKER) {
+                    hex = theme::MUTED;
+                }
+                if let Some(token) = token {
+                    hex = token_color(token);
+                }
+                let foreground = color(hex);
+                let background_color = if span.contains(Style::CODE) && !style.code_background {
+                    Some(color(theme::INLINE_CODE_BACKGROUND))
+                } else if span.contains(Style::HIGHLIGHT) {
+                    Some(color_alpha(theme::HIGHLIGHT_BACKGROUND))
+                } else {
+                    None
+                };
+                let underline = (is_marked || (span.contains(Style::LINK) && !span.contains(Style::MARKER))).then(|| {
+                    UnderlineStyle { color: Some(foreground), thickness: px(1.), wavy: false }
+                });
+                let strikethrough = (span.contains(Style::STRIKE) || (done && !span.contains(Style::LIST_MARKER)))
+                    .then(|| StrikethroughStyle { thickness: px(1.), color: Some(foreground) });
+                TextRun { len: end - start, font, color: foreground, background_color, underline, strikethrough }
+            })
+            .collect()
+    }
+
+    /// What lies under a point, in window coordinates, according to the last layout.
+    pub(super) fn hit(&self, position: Point<Pixels>) -> Option<Hit> {
+        let layout = self.last_layout.as_ref()?;
+        let line = layout
+            .lines
+            .iter()
+            .find(|line| position.y < line.bottom)
+            .or(layout.lines.last())?;
+        let height = line.text_height();
+        let local = point(
+            position.x - line.text_origin.x,
+            (position.y - line.text_origin.y).clamp(px(0.), (height - px(1.)).max(px(0.))),
+        );
+        let index = match line.wrapped.closest_index_for_position(local, line.line_height()) {
+            Ok(index) | Err(index) => index,
+        };
+        let buffer = self.document.buffer();
+        let row_start = buffer.line_start(line.row);
+        let source = line.display.source_offset(index).min(buffer.line(line.row).len());
+        let info = &self.analysis.lines.get(line.row)?;
+
+        let task = info.task.as_ref().filter(|_| !line.active).and_then(|task| {
+            let start = line.display.display_offset(task.range.start);
+            let left = line.wrapped.position_for_index(start, line.line_height())?;
+            let right = line.wrapped.position_for_index(start + TASK_OPEN.len(), line.line_height())?;
+            let inside = left.y == right.y
+                && local.y >= left.y
+                && local.y < left.y + line.line_height()
+                && local.x >= left.x - px(2.)
+                && local.x <= right.x + px(2.);
+            inside.then(|| row_start + task.range.start..row_start + task.range.end)
+        });
+        let link = info
+            .links
+            .iter()
+            .find(|link| link.range.start <= source && source < link.range.end)
+            .map(|link| (link.target.clone(), link.wiki));
+        Some(Hit { offset: buffer.clip(row_start + source), task, link })
+    }
+
+    /// Where a source range is drawn, in window coordinates, if its row is in view.
+    pub(super) fn bounds_for_offsets(&self, range: Range<usize>) -> Option<Bounds<Pixels>> {
+        let layout = self.last_layout.as_ref()?;
+        let buffer = self.document.buffer();
+        let row = buffer.row_for_offset(range.start);
+        let line = layout.lines.iter().find(|line| line.row == row)?;
+        let row_start = buffer.line_start(row);
+        let row_end = row_start + buffer.line(row).len();
+        let start = line.display.display_offset(range.start - row_start);
+        let end = line.display.display_offset(range.end.clamp(range.start, row_end) - row_start);
+        let left = line.wrapped.position_for_index(start, line.line_height())?;
+        let right = line
+            .wrapped
+            .position_for_index(end, line.line_height())
+            .filter(|right| right.y == left.y)
+            .unwrap_or(left);
+        Some(Bounds::from_corners(
+            line.text_origin + left,
+            line.text_origin + point(right.x.max(left.x + px(1.)), left.y + line.line_height()),
+        ))
+    }
+
+    /// The offset `lines` visual lines above (negative) or below the cursor at `goal_x`,
+    /// when that place is in the last layout.
+    pub(super) fn vertical_target(&self, offset: usize, lines: f32, goal_x: Pixels) -> Option<usize> {
+        let layout = self.last_layout.as_ref()?;
+        let cursor = self.bounds_for_offsets(offset..offset)?;
+        let step = cursor.size.height;
+        let y = if lines > 0. {
+            cursor.bottom() + step * (lines - 1.) + px(2.)
+        } else {
+            cursor.top() + step * (lines + 1.) - px(2.)
+        };
+        let first = layout.lines.first()?;
+        let last = layout.lines.last()?;
+        if y < first.top || y >= last.bottom {
+            return None;
+        }
+        self.hit(point(goal_x, y)).map(|hit| hit.offset)
+    }
+
+    pub(super) fn viewport_height(&self) -> Pixels {
+        self.last_layout.as_ref().map_or(px(400.), |layout| layout.bounds.size.height)
+    }
+}
+
+/// The rectangles covering display offsets `start..end` of a wrapped line, relative to
+/// its origin. `extend` adds the width of a line break at the end.
+fn range_rects(wrapped: &WrappedLine, start: usize, end: usize, line_height: Pixels, extend: bool, width: Pixels) -> Vec<Bounds<Pixels>> {
+    let Some(a) = wrapped.position_for_index(start, line_height) else {
+        return Vec::new();
+    };
+    let b = wrapped.position_for_index(end, line_height).unwrap_or(a);
+    let newline = if extend { px(NEWLINE_WIDTH) } else { px(0.) };
+    let mut rects = Vec::new();
+    if a.y == b.y {
+        if b.x + newline > a.x {
+            rects.push(Bounds::from_corners(a, point(b.x + newline, a.y + line_height)));
+        }
+        return rects;
+    }
+    rects.push(Bounds::from_corners(a, point(width.max(a.x), a.y + line_height)));
+    let mut y = a.y + line_height;
+    while y < b.y {
+        rects.push(Bounds::from_corners(point(px(0.), y), point(width, y + line_height)));
+        y += line_height;
+    }
+    if b.x + newline > px(0.) {
+        rects.push(Bounds::from_corners(point(px(0.), b.y), point(b.x + newline, b.y + line_height)));
+    }
+    rects
+}
+
+pub(super) struct EditorElement {
+    pub editor: Entity<Editor>,
+}
+
+impl Element for EditorElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Rc<Layout>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = LayoutStyle::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.editor.update(cx, |editor, cx| {
+            let layout = editor.layout(bounds, window, cx);
+            editor.last_layout = Some(layout.clone());
+            layout
+        })
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        layout: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.editor.read(cx).focus_handle.clone();
+        window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.editor.clone()), cx);
+        let focused = focus_handle.is_focused(window);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| paint_layout(layout, focused, window, cx));
+    }
+}
+
+fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut App) {
+    for line in &layout.lines {
+        let quote_left = layout.text_left + px(line.quote_depth as f32 * QUOTE_INDENT);
+        if line.style.code_background {
+            let block = Bounds::from_corners(point(quote_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
+            window.paint_quad(fill(block, color(theme::CODE_BACKGROUND)));
+        }
+        for depth in 0..line.quote_depth {
+            let x = layout.text_left + px(depth as f32 * QUOTE_INDENT + 2.);
+            window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(3.), line.bottom)), color(theme::QUOTE_BAR)));
+        }
+        if line.kind == LineKind::Rule && !line.active {
+            let y = (line.top + line.bottom) / 2.;
+            let rule = Bounds::from_corners(point(layout.text_left, y), point(layout.text_left + layout.text_width, y + px(1.)));
+            window.paint_quad(fill(rule, color(theme::BORDER)));
+        }
+        let _ = line.wrapped.paint_background(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
+    }
+    for rect in &layout.selection {
+        window.paint_quad(fill(*rect, color_alpha(theme::SELECTION)));
+    }
+    for line in &layout.lines {
+        let _ = line.wrapped.paint(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
+        if let Some(label) = &line.label {
+            let x = layout.text_left + layout.text_width - label.width() - px(10.);
+            let _ = label.paint(point(x, line.top + px(3.)), px(16.), TextAlign::Left, None, window, cx);
+        }
+    }
+    if focused && let Some(cursor) = layout.cursor {
+        window.paint_quad(fill(cursor, color(theme::CURSOR)));
+    }
+}

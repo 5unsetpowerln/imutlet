@@ -1,32 +1,49 @@
+mod editor;
+mod theme;
+
 use gpui::{
-    App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, AppContext, Bounds, Context, Entity, Focusable, KeyBinding, Window, WindowBounds, WindowOptions, actions,
+    div, prelude::*, px, size,
 };
 
-struct Workspace;
+use editor::{Editor, primary};
+
+actions!(app, [Quit]);
+
+struct Workspace {
+    editor: Entity<Editor>,
+}
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0x1e1e2e))
-            .text_color(rgb(0xcdd6f4))
-            .text_size(px(24.))
-            .child("imutlet")
+            .bg(theme::color(theme::BACKGROUND))
+            .child(self.editor.clone())
     }
 }
 
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
+    let path = std::env::args().nth(1);
+    let text = path
+        .as_deref()
+        .map(|path| std::fs::read_to_string(path).unwrap_or_default())
+        .unwrap_or_default();
+    gpui_platform::application().run(move |cx: &mut App| {
+        editor::bind_keys(cx);
+        cx.bind_keys([KeyBinding::new(primary!("q"), Quit, None)]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        let bounds = Bounds::centered(None, size(px(960.), px(720.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Workspace),
+            move |window, cx| {
+                let editor = cx.new(|cx| Editor::new(&text, cx));
+                window.focus(&editor.focus_handle(cx), cx);
+                cx.new(|_| Workspace { editor })
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);
