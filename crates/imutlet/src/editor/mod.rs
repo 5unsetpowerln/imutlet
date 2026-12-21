@@ -630,7 +630,11 @@ impl Editor {
         if (event.modifiers.secondary(cx) || self.reading)
             && let Some((target, wiki)) = hit.link
         {
-            cx.emit(EditorEvent::OpenLink { target, wiki });
+            if target.starts_with("[^") {
+                self.follow_footnote(&target, window, cx);
+            } else {
+                cx.emit(EditorEvent::OpenLink { target, wiki });
+            }
             return;
         }
         self.goal_x = None;
@@ -653,6 +657,22 @@ impl Editor {
                 self.selecting = true;
                 self.move_to(hit.offset, event.modifiers.shift, window, cx);
             }
+        }
+    }
+
+    /// Moves from a footnote reference ("[^1]") to its definition, or from a
+    /// definition ("[^1]:") to the first reference to it.
+    fn follow_footnote(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.document.text();
+        let found = match target.strip_suffix(':') {
+            Some(reference) => text.match_indices(reference).map(|(at, _)| at).find(|&at| !text[at + reference.len()..].starts_with(':')),
+            None => text
+                .match_indices(&format!("{target}:"))
+                .map(|(at, _)| at)
+                .find(|&at| at == 0 || text[..at].ends_with('\n')),
+        };
+        if let Some(at) = found {
+            self.move_to(at, false, window, cx);
         }
     }
 

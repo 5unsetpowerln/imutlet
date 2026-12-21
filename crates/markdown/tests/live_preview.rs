@@ -201,3 +201,16 @@ fn front_matter_shows_as_properties_until_edited() {
     assert_eq!(raw(text, &analysis, 2).text, "tags: [work, idea]");
     assert_eq!(analysis.lines[6].kind, LineKind::Heading(1));
 }
+
+#[test]
+fn footnotes_show_as_numbers_that_link_both_ways() {
+    let text = "Claim[^1] here.\n\n[^1]: The source.";
+    let analysis = analyze(text);
+    let reference = shown(text, &analysis, 0);
+    assert_eq!(reference.text, "Claim[1] here.");
+    assert_eq!(analysis.lines[0].links[0].target, "[^1]");
+    let definition = shown(text, &analysis, 2);
+    assert_eq!(definition.text, "1. The source.");
+    assert_eq!(styled(&definition, Style::LINK), vec!["1"]);
+    assert_eq!(analysis.lines[2].links[0].target, "[^1]:");
+}

@@ -375,9 +375,12 @@ impl Analyzer<'_> {
                 self.extend_inner(&range);
                 self.span(range, Style::HTML);
             }
-            Event::FootnoteReference(_) => {
+            Event::FootnoteReference(label) => {
                 self.extend_inner(&range);
-                self.span(range, Style::LINK);
+                // "[^1]" shows as "[1]", and leads to its definition.
+                self.span(range.clone(), Style::LINK);
+                self.marker(range.start + 1..range.start + 2);
+                self.link_on_line(format!("[^{label}]"), &range);
             }
             Event::Rule => {
                 let row = self.row(range.start);
@@ -430,6 +433,20 @@ impl Analyzer<'_> {
             | Tag::Strikethrough
             | Tag::Superscript
             | Tag::Subscript => self.open.push(Open { range, inner: None, link: None }),
+            Tag::FootnoteDefinition(label) => {
+                // "[^1]: text" shows as "1. text"; the label leads back to the reference.
+                let marker = range.start..range.start + label.len() + 4;
+                if self.text.get(marker.clone()) == Some(&format!("[^{label}]:")) {
+                    let row = self.row(range.start);
+                    let start = self.line_starts[row];
+                    self.marker(range.start..range.start + 2);
+                    self.span(range.start + 2..range.start + 2 + label.len(), Style::LINK);
+                    let colon = marker.end - 2 - start..marker.end - start;
+                    self.lines[row].spans.push((colon.clone(), Style::MARKER));
+                    self.lines[row].replacements.push((colon, "."));
+                    self.link_on_line(format!("[^{label}]:"), &marker);
+                }
+            }
             Tag::Link { link_type, dest_url, .. } | Tag::Image { link_type, dest_url, .. } => {
                 let wiki = matches!(link_type, LinkType::WikiLink { .. });
                 self.open.push(Open {
@@ -485,6 +502,14 @@ impl Analyzer<'_> {
             let end = range.end.min(self.line_range(row).end);
             self.lines[row].links.push(LinkRef { target, range: range.start - start..end - start, wiki });
         }
+    }
+
+    /// Records a link over `range` on the line it starts on.
+    fn link_on_line(&mut self, target: String, range: &Range<usize>) {
+        let row = self.row(range.start);
+        let start = self.line_starts[row];
+        let end = range.end.min(self.line_range(row).end);
+        self.lines[row].links.push(LinkRef { target, range: range.start - start..end - start, wiki: false });
     }
 
     fn heading(&mut self, level: u8, range: &Range<usize>) {
