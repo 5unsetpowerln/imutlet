@@ -1,6 +1,7 @@
 mod editor;
 mod fork;
 mod theme;
+mod ui;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -94,6 +95,7 @@ fn main() {
     let Args { location, initial, .. } = args;
     gpui_platform::application().run(move |cx: &mut App| {
         editor::bind_keys(cx);
+        ui::text_input::bind_keys(cx);
         workspace::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(primary!("q"), Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());

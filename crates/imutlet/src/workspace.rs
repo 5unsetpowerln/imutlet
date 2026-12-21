@@ -12,15 +12,23 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, SharedString, Subscription, Task,
-    Window, actions, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, MouseButton,
+    SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use imutlet_remote::{Entry, Error, Fs, LocalFs, SshOptions, SshTarget, connect_ssh};
 
 use crate::editor::{Editor, EditorEvent, ImageState, primary};
 use crate::theme::{self, color};
+use crate::ui::text_input::{Cancel, Confirm};
 
-actions!(workspace, [Save, NewNote]);
+mod files;
+
+use files::{FileAction, Overlay};
+
+actions!(workspace, [Save, NewNote, RenameNote]);
+
+/// Where deleted files go: a trash folder inside the vault.
+const TRASH: &str = ".trash";
 
 /// How long typing must pause before the note is saved.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
@@ -32,7 +40,13 @@ fn conflict_message() -> String {
 }
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(primary!("s"), Save, None), KeyBinding::new(primary!("n"), NewNote, None)]);
+    cx.bind_keys([
+        KeyBinding::new(primary!("s"), Save, None),
+        KeyBinding::new(primary!("n"), NewNote, None),
+        KeyBinding::new("f2", RenameNote, None),
+        KeyBinding::new("enter", Confirm, Some("Dialog")),
+        KeyBinding::new("escape", Cancel, Some("Dialog")),
+    ]);
 }
 
 pub enum Location {
@@ -180,8 +194,11 @@ struct Row {
 pub struct Workspace {
     /// Holds the keyboard while no note is open, so that the workspace's keys work.
     focus_handle: FocusHandle,
-    /// A note was opened: the editor takes the keyboard at the next render.
-    focus_editor: bool,
+    /// The keyboard goes back to the note (or to the workspace, with no note) at the
+    /// next render: a note was opened, or a dialog closed.
+    refocus: bool,
+    /// A menu or dialog over the window.
+    overlay: Option<Overlay>,
     label: String,
     fs: Option<Arc<dyn Fs>>,
     status: Option<String>,
@@ -232,7 +249,8 @@ impl Workspace {
 
         Self {
             focus_handle,
-            focus_editor: false,
+            refocus: false,
+            overlay: None,
             label,
             fs: None,
             status: Some("Opening...".into()),
@@ -327,7 +345,7 @@ impl Workspace {
                         editor.reset(&text, false, cx);
                         editor.version()
                     });
-                    this.focus_editor = true;
+                    this.refocus = true;
                     this.note = Some(OpenNote {
                         path,
                         modified: file.modified,
@@ -551,33 +569,28 @@ impl Workspace {
         .detach();
     }
 
-    fn new_note(&mut self, cx: &mut Context<Self>) {
+    fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.note.as_ref().map_or("", |note| parent(&note.path)).to_string();
-        self.run(
-            cx,
-            move |fs| {
-                for number in 0..1000 {
-                    let name = if number == 0 { "Untitled.md".to_string() } else { format!("Untitled {number}.md") };
-                    let path = join(&dir, &name);
-                    if fs.stat(&path)?.is_none() {
-                        fs.write(&path, b"", None)?;
-                        return Ok(path);
-                    }
-                }
-                Err(Error::Io("no free name for a new note".into()))
-            },
-            |this, result, cx| match result {
-                Ok(path) => {
-                    this.index_file(path.clone());
-                    this.open(path, cx);
-                }
-                Err(error) => {
-                    this.status = Some(format!("Could not create a note: {error}"));
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
+        self.start(FileAction::NewNote { dir }, window, cx);
+    }
+
+    /// Gives the keyboard back to the note, or to the workspace when none is open.
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refocus = false;
+        if self.note.is_some() {
+            window.focus(&self.editor.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// Closes the open note, as when it was deleted.
+    fn close_note(&mut self, cx: &mut Context<Self>) {
+        self.note = None;
+        self.save_task = None;
+        self.editor.update(cx, |editor, cx| editor.reset("", false, cx));
+        self.refocus = true;
+        cx.notify();
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -640,8 +653,10 @@ impl Workspace {
                 .hover(|style| style.bg(color(theme::SURFACE)))
                 .when(selected, |style| style.bg(color(theme::BORDER)))
                 .child(format!("{icon}{name}"))
+                .on_mouse_down(MouseButton::Right, self.menu_listener(Some((row.path.clone(), is_dir)), cx))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.activate(&path, is_dir, window, cx)))
         });
+        let rows: Vec<_> = rows.collect();
         div()
             .w(px(240.))
             .h_full()
@@ -652,14 +667,63 @@ impl Workspace {
             .border_color(color(theme::BORDER))
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
                     .px(px(12.))
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .text_color(color(theme::MUTED))
-                    .child(self.label.clone()),
+                    .py(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(13.))
+                            .text_color(color(theme::TEXT))
+                            .child(vault_name(&self.label)),
+                    )
+                    .child(header_button("new-note", "+ Note").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.start(FileAction::NewNote { dir: String::new() }, window, cx)
+                    })))
+                    .child(header_button("new-folder", "+ Folder").on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.start(FileAction::NewFolder { dir: String::new() }, window, cx),
+                    ))),
             )
-            .child(div().id("files").flex_1().overflow_y_scroll().children(rows))
+            .child(
+                div()
+                    .id("files")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .pb(px(40.))
+                    .on_mouse_down(MouseButton::Right, self.menu_listener(None, cx))
+                    .children(rows),
+            )
     }
+}
+
+/// The vault's name for the sidebar: the last part of its location, after the host
+/// for a remote one.
+fn vault_name(label: &str) -> String {
+    let path = label.trim_end_matches('/');
+    let name = path.rsplit(['/', ':']).find(|part| !part.is_empty()).unwrap_or(path);
+    match label.split_once(':') {
+        Some((host, _)) if !host.contains('/') && host != name => format!("{host}: {name}"),
+        _ => name.to_string(),
+    }
+}
+
+fn header_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .text_size(px(12.))
+        .text_color(color(theme::MUTED))
+        .cursor_pointer()
+        .hover(|style| style.bg(color(theme::BORDER)).text_color(color(theme::TEXT)))
+        .child(label)
 }
 
 impl Workspace {
@@ -688,10 +752,10 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.focus_editor && self.note.is_some() {
-            self.focus_editor = false;
-            let editor = self.editor.focus_handle(cx);
-            cx.defer_in(window, move |_, window, cx| window.focus(&editor, cx));
+        if self.refocus && self.overlay.is_none() {
+            self.refocus = false;
+            let focus = if self.note.is_some() { self.editor.focus_handle(cx) } else { self.focus_handle.clone() };
+            cx.defer_in(window, move |_, window, cx| window.focus(&focus, cx));
         }
         let unsaved = self
             .note
@@ -700,6 +764,7 @@ impl Render for Workspace {
         let title = self.note.as_ref().map_or(String::new(), |note| note.path.clone());
         div()
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .flex()
             .flex_row()
@@ -710,7 +775,13 @@ impl Render for Workspace {
                 let force = this.note.as_ref().is_some_and(|note| note.conflict);
                 this.save(force, cx);
             }))
-            .on_action(cx.listener(|this, _: &NewNote, _, cx| this.new_note(cx)))
+            .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_note(window, cx)))
+            .on_action(cx.listener(|this, _: &RenameNote, window, cx| {
+                if let Some(note) = &this.note {
+                    let path = note.path.clone();
+                    this.start(FileAction::Rename { path, is_dir: false }, window, cx);
+                }
+            }))
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -737,5 +808,6 @@ impl Render for Workspace {
                     )
                     .child(div().flex_1().overflow_hidden().child(self.render_body())),
             )
+            .children(self.render_overlay(cx))
     }
 }
