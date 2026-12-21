@@ -139,6 +139,20 @@ impl LineLayout {
     fn text_height(&self) -> Pixels {
         self.wrapped.size(self.style.line_height).height
     }
+
+    /// Where the caret for a display offset is drawn. An offset where the line wraps is
+    /// both the end of one visual line and the start of the next; gpui gives the end,
+    /// but a caret there belongs at the start of the next line, or moving down from
+    /// it would find the same offset again.
+    fn caret_position(&self, index: usize) -> Option<Point<Pixels>> {
+        let height = self.line_height();
+        let position = self.wrapped.position_for_index(index, height)?;
+        let next = self.display.text[index..].chars().next().map(|c| index + c.len_utf8());
+        match next.and_then(|next| self.wrapped.position_for_index(next, height)) {
+            Some(after) if after.y > position.y => Some(point(px(0.), after.y)),
+            _ => Some(position),
+        }
+    }
 }
 
 pub(super) struct Layout {
@@ -252,7 +266,7 @@ impl Editor {
             }
             if line.row == head_row {
                 let index = line.display.display_offset(selection.head - row_start);
-                if let Some(position) = line.wrapped.position_for_index(index, line.line_height()) {
+                if let Some(position) = line.caret_position(index) {
                     let origin = line.text_origin + position;
                     cursor = Some(Bounds::new(origin, size(px(2.), line.line_height())));
                 }
@@ -526,7 +540,7 @@ impl Editor {
         let row_end = row_start + buffer.line(row).len();
         let start = line.display.display_offset(range.start - row_start);
         let end = line.display.display_offset(range.end.clamp(range.start, row_end) - row_start);
-        let left = line.wrapped.position_for_index(start, line.line_height())?;
+        let left = line.caret_position(start)?;
         let right = line
             .wrapped
             .position_for_index(end, line.line_height())
@@ -539,22 +553,28 @@ impl Editor {
     }
 
     /// The offset `lines` visual lines above (negative) or below the cursor at `goal_x`,
-    /// when that place is in the last layout.
+    /// when that line is in the last layout. Rows have padding (headings) and images
+    /// under them, so it steps through the visual lines themselves, not by pixels.
     pub(super) fn vertical_target(&self, offset: usize, lines: f32, goal_x: Pixels) -> Option<usize> {
         let layout = self.last_layout.as_ref()?;
         let cursor = self.bounds_for_offsets(offset..offset)?;
-        let step = cursor.size.height;
-        let y = if lines > 0. {
-            cursor.bottom() + step * (lines - 1.) + px(2.)
-        } else {
-            cursor.top() + step * (lines + 1.) - px(2.)
-        };
-        let first = layout.lines.first()?;
-        let last = layout.lines.last()?;
-        if y < first.top || y >= last.bottom {
-            return None;
-        }
-        self.hit(point(goal_x, y)).map(|hit| hit.offset)
+        let row = self.document.buffer().row_for_offset(offset);
+        // The visual lines in view, top to bottom, by the row and the middle of each.
+        let middles: Vec<(usize, Pixels)> = layout
+            .lines
+            .iter()
+            .flat_map(|line| {
+                let height = line.line_height();
+                let count = ((line.text_height() / height).round() as usize).max(1);
+                (0..count).map(move |index| (line.row, line.text_origin.y + height * (index as f32 + 0.5)))
+            })
+            .collect();
+        let current = middles
+            .iter()
+            .position(|&(line_row, middle)| line_row == row && (middle - cursor.center().y).abs() < cursor.size.height / 2.)?;
+        let target = usize::try_from(current as isize + lines as isize).ok()?;
+        let &(_, middle) = middles.get(target)?;
+        self.hit(point(goal_x, middle)).map(|hit| hit.offset)
     }
 
     pub(super) fn viewport_height(&self) -> Pixels {
