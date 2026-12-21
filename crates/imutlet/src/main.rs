@@ -1,6 +1,7 @@
 mod askpass;
 mod editor;
 mod fork;
+mod render;
 mod settings;
 mod theme;
 mod ui;

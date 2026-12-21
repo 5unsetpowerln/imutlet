@@ -216,6 +216,11 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Whether a file is one the app shows in a tab of its own, rather than as text.
+pub(crate) fn viewable(path: &str) -> bool {
+    image_format(path).is_some()
+}
+
 fn image_format(path: &str) -> Option<ImageFormat> {
     let extension = path.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match extension.as_str() {
@@ -236,10 +241,14 @@ fn image_state(path: &str, bytes: Vec<u8>) -> ImageState {
     let Some(format) = image_format(path) else {
         return ImageState::Failed(format!("{path} is not an image this app shows"));
     };
+    if format == ImageFormat::Svg {
+        return match crate::render::svg(&bytes) {
+            Ok(picture) => ImageState::Ready { image: picture.image, width: picture.width, height: picture.height },
+            Err(error) => ImageState::Failed(format!("{path}: {error}")),
+        };
+    }
     let (width, height) = match imagesize::blob_size(&bytes) {
         Ok(size) => (size.width as f32, size.height as f32),
-        // imagesize does not read SVG; draw it at a modest size.
-        Err(_) if format == ImageFormat::Svg => (320., 240.),
         Err(error) => return ImageState::Failed(format!("{path}: {error}")),
     };
     if width < 1. || height < 1. {
@@ -650,7 +659,7 @@ impl Workspace {
                 }
             }
             cx.notify();
-        } else if path.ends_with(".md") {
+        } else if path.ends_with(".md") || viewable(path) {
             self.open(path.to_string(), open_in, window, cx);
         }
     }

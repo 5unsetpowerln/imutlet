@@ -34,6 +34,8 @@ pub(super) struct Tab {
     /// and notes.
     pub unresolved_key: Option<(String, u64, usize, u64)>,
     pub note: Option<OpenNote>,
+    /// A file the tab shows instead of a note: an image or an SVG.
+    pub file: Option<FileView>,
     /// The note being read into this tab.
     pub opening: Option<String>,
     pub back: Vec<String>,
@@ -46,9 +48,15 @@ pub(super) struct Tab {
     _subscription: Subscription,
 }
 
+/// A file shown in a tab, as a picture.
+pub(super) struct FileView {
+    pub path: String,
+    pub state: ImageState,
+}
+
 impl Tab {
     pub fn path(&self) -> Option<&str> {
-        self.note.as_ref().map(|note| note.path.as_str())
+        self.note.as_ref().map(|note| note.path.as_str()).or(self.file.as_ref().map(|file| file.path.as_str()))
     }
 
     pub fn unsaved(&self, cx: &App) -> bool {
@@ -187,6 +195,7 @@ impl Workspace {
             note: None,
             opening: None,
             unresolved_key: None,
+            file: None,
             back: Vec::new(),
             forward: Vec::new(),
             save_task: None,
@@ -285,6 +294,9 @@ impl Workspace {
         }
         tab.opening = Some(path.clone());
         cx.notify();
+        if super::viewable(&path) {
+            return self.load_file(id, path, cx);
+        }
         let read = path.clone();
         self.run(cx, move |fs| fs.read(&read), move |this, result, cx| {
             if this.tab(id).and_then(|tab| tab.opening.as_deref()) != Some(path.as_str()) {
@@ -301,6 +313,7 @@ impl Workspace {
                         twin.unwrap_or_else(|| (String::from_utf8_lossy(&file.bytes).into_owned(), file.modified));
                     let tab = this.tab_mut(id).expect("checked above");
                     tab.opening = None;
+                    tab.file = None;
                     let reveal = tab.reveal.take();
                     let version = tab.editor.update(cx, |editor, cx| {
                         editor.reset(&text, false, cx);
@@ -327,6 +340,32 @@ impl Workspace {
                     }
                     this.status = Some(format!("Could not open {path}: {error}"));
                 }
+            }
+            cx.notify();
+        })
+        .detach();
+    }
+
+    /// Reads an image or an SVG into tab `id`, in place of its note.
+    fn load_file(&mut self, id: usize, path: String, cx: &mut Context<Self>) {
+        let read = path.clone();
+        self.run(cx, move |fs| fs.read(&read).map(|file| image_state(&read, file.bytes)), move |this, result, cx| {
+            let Some(tab) = this.tab_mut(id).filter(|tab| tab.opening.as_deref() == Some(path.as_str())) else {
+                return;
+            };
+            tab.opening = None;
+            match result {
+                Ok(state) => {
+                    tab.note = None;
+                    tab.save_task = None;
+                    tab.find = None;
+                    tab.editor.update(cx, |editor, cx| editor.reset("", false, cx));
+                    tab.file = Some(FileView { path: path.clone(), state });
+                    this.recent.retain(|recent| *recent != path);
+                    this.recent.insert(0, path);
+                    this.status = None;
+                }
+                Err(error) => this.status = Some(format!("Could not open {path}: {error}")),
             }
             cx.notify();
         })
@@ -842,6 +881,9 @@ impl Workspace {
     /// A tab's note, or, while it has none, what to do: an editor with no note behind
     /// it would take typing that is saved nowhere.
     fn render_tab_body(&self, tab: Option<&Tab>, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(file) = tab.and_then(|tab| tab.file.as_ref()) {
+            return render_file(file);
+        }
         if let Some(tab) = tab.filter(|tab| tab.note.is_some()) {
             return div()
                 .size_full()
@@ -990,4 +1032,20 @@ mod tests {
         assert_eq!(word_count(without_front_matter("---\ntitle: x\ntags: [a, b]\n---\n# Plan\n\nBody text.")), 3);
         assert_eq!(without_front_matter("---\nnot closed"), "---\nnot closed");
     }
+}
+
+/// A file shown in a tab: the picture at its own size, made smaller to fit.
+fn render_file(file: &FileView) -> AnyElement {
+    let body = match &file.state {
+        ImageState::Ready { image, width, height } => gpui::img(image.clone())
+            .w(px(*width))
+            .h(px(*height))
+            .max_w_full()
+            .max_h_full()
+            .object_fit(gpui::ObjectFit::Contain)
+            .into_any_element(),
+        ImageState::Failed(reason) => div().text_color(color(theme::ERROR)).child(reason.clone()).into_any_element(),
+        _ => div().text_color(color(theme::MUTED)).child("Opening...").into_any_element(),
+    };
+    div().id("file-view").size_full().p(px(24.)).flex().items_center().justify_center().child(body).into_any_element()
 }
