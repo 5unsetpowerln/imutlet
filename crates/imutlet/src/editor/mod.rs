@@ -191,6 +191,9 @@ pub enum EditorEvent {
     PasteImage(Image),
     /// A link was clicked with the secondary modifier (ctrl, or cmd on macOS).
     OpenLink { target: String, wiki: bool },
+    /// The mouse went onto a link with the secondary modifier held (or any link in
+    /// reading view), at a point of the window; `None` when it left it.
+    HoverLink(Option<(String, bool, Point<Pixels>)>),
     /// The note embeds an image the editor has not got. Whoever owns the editor
     /// loads it and hands it over with `set_image`.
     NeedImage { source: String, wiki: bool },
@@ -225,6 +228,8 @@ pub struct Editor {
     goal_x: Option<Pixels>,
     autoscroll: bool,
     selecting: bool,
+    /// The link last reported under the mouse.
+    hovered_link: Option<(String, bool)>,
     heights: HashMap<u64, Pixels>,
     /// Column widths of the tables drawn as grids, by table.
     table_columns: HashMap<usize, table::TableColumns>,
@@ -262,6 +267,7 @@ impl Editor {
             goal_x: None,
             autoscroll: false,
             selecting: false,
+            hovered_link: None,
             heights: HashMap::new(),
             table_columns: HashMap::new(),
             last_layout: None,
@@ -633,6 +639,16 @@ impl Editor {
             && let Some(hit) = self.hit(event.position)
         {
             self.move_to(hit.offset, true, window, cx);
+            return;
+        }
+        let inside = self.last_layout.as_ref().is_some_and(|layout| layout.bounds.contains(&event.position));
+        let link = (inside && (event.modifiers.secondary(cx) || self.reading))
+            .then(|| self.hit(event.position))
+            .flatten()
+            .and_then(|hit| hit.link);
+        if link != self.hovered_link {
+            self.hovered_link = link.clone();
+            cx.emit(EditorEvent::HoverLink(link.map(|(target, wiki)| (target, wiki, event.position))));
         }
     }
 

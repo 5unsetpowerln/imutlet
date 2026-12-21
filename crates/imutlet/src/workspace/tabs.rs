@@ -381,6 +381,7 @@ impl Workspace {
             EditorEvent::OpenLink { target, wiki } => self.open_link(id, target, *wiki, cx),
             EditorEvent::NeedImage { source, wiki } => self.load_image(id, source.clone(), *wiki, cx),
             EditorEvent::PasteImage(image) => self.paste_image(id, image, window, cx),
+            EditorEvent::HoverLink(hover) => self.hover_link(id, hover.clone(), cx),
         }
     }
 
@@ -426,12 +427,31 @@ impl Workspace {
             return;
         };
         let editor = tab.editor.clone();
+        let note = tab.path().map(str::to_string);
+        let shown = note.clone();
+        // The tab may show another note by the time the image is read, where the
+        // source may mean another file.
+        let still = move |this: &Workspace| this.tab(id).and_then(Tab::path).map(str::to_string) == shown;
+        self.load_image_into(editor, note, source, wiki, still, cx);
+    }
+
+    /// Hands `editor`, showing the note at `note`, the image or note it embeds as
+    /// `source`, unless `still` says it shows something else by then.
+    pub(super) fn load_image_into(
+        &mut self,
+        editor: Entity<Editor>,
+        note: Option<String>,
+        source: String,
+        wiki: bool,
+        still: impl Fn(&Workspace) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = note.as_deref().map_or("", parent).to_string();
         if source.contains("://") || source.starts_with("data:") {
             let state = ImageState::Failed("images from the web are not loaded".into());
             editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
             return;
         }
-        let note = tab.path().map(str::to_string);
         // A note, or a part of one: "Note", "Note#Heading", "#Heading" of this note.
         let (file, heading) = source.split_once('#').map_or((source.as_str(), None), |(file, heading)| (file, Some(heading)));
         let is_note = !file.rsplit('/').next().unwrap_or(file).contains('.') || file.ends_with(".md");
@@ -439,7 +459,7 @@ impl Workspace {
             let text = if file.is_empty() {
                 Some(editor.read(cx).text().to_string())
             } else {
-                let path = self.resolve(&self.note_dir(id), &with_extension(file), wiki);
+                let path = self.resolve(&dir, &with_extension(file), wiki);
                 self.cache.notes.get(&path).map(|cached| cached.text.to_string())
             };
             let state = match text {
@@ -456,10 +476,9 @@ impl Workspace {
             editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
             return;
         }
-        let path = self.resolve(&self.note_dir(id), &source, wiki);
+        let path = self.resolve(&dir, &source, wiki);
         self.run(cx, move |fs| fs.read(&path).map(|file| image_state(&path, file.bytes)), move |this, result, cx| {
-            // The tab shows another note now: the source may mean another file there.
-            if this.tab(id).and_then(Tab::path).map(str::to_string) != note {
+            if !still(this) {
                 return;
             }
             let state = result.unwrap_or_else(|error| ImageState::Failed(error.to_string()));

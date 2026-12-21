@@ -31,6 +31,7 @@ mod graph;
 mod links;
 mod panels;
 mod picker;
+mod preview;
 mod search;
 mod session;
 mod settings_view;
@@ -346,6 +347,10 @@ pub struct Workspace {
     layout_signature: Option<u64>,
     /// Writes the layout once it has stayed the same for a moment.
     layout_task: Option<Task<()>>,
+    /// The linked note shown while the mouse rests on a link.
+    preview: Option<preview::Preview>,
+    /// Counts hovers, so that a preview waiting to close stays when the mouse comes back.
+    preview_generation: u64,
     next_tab: usize,
     /// Notes opened lately, the latest first, for the quick switcher.
     recent: Vec<String>,
@@ -431,6 +436,8 @@ impl Workspace {
             restore: None,
             layout_signature: None,
             layout_task: None,
+            preview: None,
+            preview_generation: 0,
             next_tab: 0,
             recent: Vec::new(),
             cache: NoteCache::default(),
@@ -874,6 +881,7 @@ impl Render for Workspace {
                     .child(self.render_status_bar(cx)),
             )
             .when(self.right_sidebar, |this| this.child(self.render_panels(cx)))
+            .children(self.render_preview(cx))
             .children(self.render_graph(cx))
             .children(self.render_overlay(cx))
     }
