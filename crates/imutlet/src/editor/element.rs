@@ -11,11 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{
-    App, Bounds, ContentMask, Context, Corners, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Image, InspectorElementId,
-    LayoutId, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style as LayoutStyle, TextAlign, TextRun,
-    UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size,
-};
+use gpui::{App, Bounds, ContentMask, Context, Corners, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Image, InspectorElementId, LayoutId, PathBuilder, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style as LayoutStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size};
 use imutlet_highlight::Token;
 use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, LineInfo, LineKind, PropertyRow, Style, TASK_OPEN, display_line};
 
@@ -156,6 +152,8 @@ pub(super) struct LineLayout {
     kind: LineKind,
     quote_depth: u8,
     callout: Option<CalloutLine>,
+    /// Whether the row is folded, when it can fold and shows its arrow.
+    fold: Option<bool>,
     /// How the row is drawn when it belongs to a table shown as a grid.
     table: Option<TableRow>,
     /// The language shown on an inactive opening fence.
@@ -225,6 +223,8 @@ impl Editor {
 
     pub(super) fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Rc<Layout> {
         self.refresh_analysis();
+        let hidden = self.hidden_rows();
+        self.hidden = hidden.clone();
         for (source, wiki) in std::mem::take(&mut self.wanted_images) {
             cx.emit(EditorEvent::NeedImage { source, wiki });
         }
@@ -249,6 +249,9 @@ impl Editor {
             .collect();
         let heights: Vec<Pixels> = (0..row_count)
             .map(|row| {
+                if hidden[row] {
+                    return px(0.);
+                }
                 self.heights.get(&keys[row]).copied().unwrap_or_else(|| {
                     let style = row_style(&self.analysis.lines[row], active_rows.contains(&row));
                     style.pad_top + style.line_height + style.pad_bottom
@@ -279,7 +282,7 @@ impl Editor {
         self.scroll_y = self.scroll_y.clamp(px(0.), max_scroll);
 
         let first = (0..row_count)
-            .find(|&row| tops[row] + heights[row] > self.scroll_y)
+            .find(|&row| !hidden[row] && tops[row] + heights[row] > self.scroll_y)
             .unwrap_or(row_count.saturating_sub(1));
         let mut lines = Vec::new();
         let mut y = bounds.top() + tops[first] - self.scroll_y;
@@ -287,12 +290,24 @@ impl Editor {
             if y > bounds.bottom() {
                 break;
             }
+            if hidden[row] {
+                continue;
+            }
             let active = active_rows.contains(&row);
             if !active && let Some(table) = self.analysis.lines[row].table {
                 let style = row_style(&self.analysis.lines[row], false);
                 self.measure_table(table, &style, window);
             }
-            let line = self.layout_row(row, active, text_left, text_width, y, window);
+            let mut line = self.layout_row(row, active, text_left, text_width, y, window);
+            // Headings show their fold arrow, list items only on the cursor's row.
+            let shows_arrow = matches!(self.analysis.lines[row].kind, LineKind::Heading(_)) || row == head_row;
+            line.fold = if self.is_folded(row) {
+                Some(true)
+            } else if shows_arrow && self.foldable(row).is_some() {
+                Some(false)
+            } else {
+                None
+            };
             y = line.bottom;
             self.heights.insert(keys[row], line.bottom - line.top);
             lines.push(line);
@@ -385,6 +400,7 @@ impl Editor {
             kind: info.kind.clone(),
             quote_depth: info.quote_depth,
             callout: info.callout,
+            fold: None,
             table: None,
             label,
             images: Vec::new(),
@@ -574,6 +590,16 @@ impl Editor {
     }
 
     /// What lies under a point, in window coordinates, according to the last layout.
+    /// The row whose fold arrow is at `position`.
+    pub(super) fn fold_arrow_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let layout = self.last_layout.as_ref()?;
+        let left = layout.text_left - px(FOLD_ARROW_LEFT + 4.);
+        if position.x < left || position.x > layout.text_left - px(2.) {
+            return None;
+        }
+        layout.lines.iter().find(|line| line.fold.is_some() && line.top <= position.y && position.y < line.bottom).map(|line| line.row)
+    }
+
     pub(super) fn hit(&self, position: Point<Pixels>) -> Option<Hit> {
         let layout = self.last_layout.as_ref()?;
         let line = layout
@@ -754,8 +780,32 @@ impl Element for EditorElement {
     }
 }
 
+/// Where a row's fold arrow sits, left of the text.
+const FOLD_ARROW_LEFT: f32 = 24.;
+
+fn paint_fold_arrow(line: &LineLayout, folded: bool, text_left: Pixels, window: &mut Window) {
+    let center = point(text_left - px(FOLD_ARROW_LEFT - 7.), line.text_origin.y + line.line_height() / 2.);
+    let size = px(4.);
+    let mut path = PathBuilder::stroke(px(1.5));
+    if folded {
+        path.move_to(point(center.x - size / 2., center.y - size));
+        path.line_to(point(center.x + size / 2., center.y));
+        path.line_to(point(center.x - size / 2., center.y + size));
+    } else {
+        path.move_to(point(center.x - size, center.y - size / 2.));
+        path.line_to(point(center.x, center.y + size / 2.));
+        path.line_to(point(center.x + size, center.y - size / 2.));
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color(if folded { theme::ACCENT } else { theme::MUTED }));
+    }
+}
+
 fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut App) {
     for line in &layout.lines {
+        if let Some(folded) = line.fold {
+            paint_fold_arrow(line, folded, layout.text_left, window);
+        }
         let quote_left = layout.text_left + px(line.quote_depth as f32 * QUOTE_INDENT);
         if line.style.code_background {
             let block = Bounds::from_corners(point(quote_left, line.top), point(layout.text_left + layout.text_width, line.bottom));

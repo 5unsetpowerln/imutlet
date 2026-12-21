@@ -14,7 +14,7 @@ use super::{
     BookmarkNote, CloseTab, DeleteNote, OpenGraph, OpenSettings, OpenVault, ShowLocalGraph, ShowBookmarks, ToggleReadingView, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
     MoveNote, Save, SplitRight, Workspace, join, parent,
 };
-use crate::editor::{InsertLink, MoveLineDown, MoveLineUp, Redo, ToggleBold, ToggleCheckbox, ToggleCode, ToggleComment, ToggleHighlight, ToggleItalic, ToggleStrikethrough, Undo};
+use crate::editor::{FoldAll, InsertLink, MoveLineDown, MoveLineUp, Redo, ToggleBold, ToggleCheckbox, ToggleCode, ToggleComment, ToggleHighlight, ToggleItalic, ToggleFold, ToggleStrikethrough, Undo, UnfoldAll};
 use crate::theme::{self, color, color_alpha};
 use crate::ui::fuzzy::fuzzy_match;
 use crate::ui::{TextInput, TextInputEvent};
@@ -93,6 +93,9 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Toggle checkbox status", Box::new(ToggleCheckbox)),
         ("Insert Markdown link", Box::new(InsertLink)),
         ("Move file to another folder", Box::new(MoveNote)),
+        ("Toggle fold on the current line", Box::new(ToggleFold)),
+        ("Fold all headings and lists", Box::new(FoldAll)),
+        ("Unfold all headings and lists", Box::new(UnfoldAll)),
         ("Move line up", Box::new(MoveLineUp)),
         ("Move line down", Box::new(MoveLineDown)),
         ("Undo", Box::new(Undo)),

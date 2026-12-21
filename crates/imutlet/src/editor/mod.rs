@@ -4,6 +4,7 @@
 mod commands;
 mod element;
 mod embed;
+mod fold;
 mod suggest;
 mod table;
 
@@ -74,6 +75,9 @@ actions!(
         InsertLink,
         MoveLineUp,
         MoveLineDown,
+        ToggleFold,
+        FoldAll,
+        UnfoldAll,
     ]
 );
 
@@ -230,6 +234,10 @@ pub struct Editor {
     selecting: bool,
     /// The link last reported under the mouse.
     hovered_link: Option<(String, bool)>,
+    /// Folded rows with their text, to find them again after edits.
+    folds: Vec<(usize, String)>,
+    /// Which rows the last layout hid in folds.
+    hidden: Vec<bool>,
     heights: HashMap<u64, Pixels>,
     /// Column widths of the tables drawn as grids, by table.
     table_columns: HashMap<usize, table::TableColumns>,
@@ -268,6 +276,8 @@ impl Editor {
             autoscroll: false,
             selecting: false,
             hovered_link: None,
+            folds: Vec::new(),
+            hidden: Vec::new(),
             heights: HashMap::new(),
             table_columns: HashMap::new(),
             last_layout: None,
@@ -439,7 +449,16 @@ impl Editor {
             let row = buffer.row_for_offset(head);
             let column = head - buffer.line_start(row);
             let rows = lines.abs().max(1.) as usize;
-            let target_row = if lines < 0. { row.saturating_sub(rows) } else { (row + rows).min(buffer.line_count() - 1) };
+            let count = buffer.line_count();
+            let mut target_row = if lines < 0. { row.saturating_sub(rows) } else { (row + rows).min(count - 1) };
+            // Folded rows are passed over; the first row is never folded away.
+            let hidden = |row: usize| self.hidden.get(row).copied().unwrap_or(false);
+            while hidden(target_row) && target_row > 0 && target_row + 1 < count {
+                target_row = if lines < 0. { target_row - 1 } else { target_row + 1 };
+            }
+            if hidden(target_row) {
+                return buffer.line_start(row) + buffer.line(row).len();
+            }
             if target_row == row {
                 return if lines < 0. { 0 } else { buffer.len() };
             }
@@ -595,6 +614,10 @@ impl Editor {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        if let Some(row) = self.fold_arrow_at(event.position) {
+            self.toggle_fold(row, window, cx);
+            return;
+        }
         let Some(hit) = self.hit(event.position) else {
             return;
         };
@@ -792,6 +815,9 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
                 this.run_command(|text, selection| commands::move_lines(text, selection, true), window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleFold, window, cx| this.toggle_fold_at_cursor(window, cx)))
+            .on_action(cx.listener(|this, _: &FoldAll, _, cx| this.fold_all(true, cx)))
+            .on_action(cx.listener(|this, _: &UnfoldAll, _, cx| this.fold_all(false, cx)))
             .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
                 this.run_command(|text, selection| commands::move_lines(text, selection, false), window, cx)
             }))
