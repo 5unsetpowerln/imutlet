@@ -267,6 +267,17 @@ impl Editor {
         cx.notify();
     }
 
+    /// Selects a range of the text and scrolls it into view, as for a search hit.
+    pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let buffer = self.document.buffer();
+        let clip = |offset: usize| buffer.clip(offset.min(buffer.len()));
+        let selection = Selection::new(clip(range.start), clip(range.end));
+        self.document.set_selection(selection);
+        self.autoscroll = true;
+        self.goal_x = None;
+        cx.notify();
+    }
+
     fn refresh_analysis(&mut self) {
         let version = self.document.version();
         if self.analysis_version == Some(version) {

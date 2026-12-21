@@ -32,6 +32,8 @@ pub(super) struct Tab {
     pub back: Vec<String>,
     pub forward: Vec<String>,
     pub save_task: Option<Task<()>>,
+    /// Text to select once the note being read is shown, as a search hit.
+    pub reveal: Option<std::ops::Range<usize>>,
     _subscription: Subscription,
 }
 
@@ -95,7 +97,17 @@ impl Workspace {
         let subscription = cx.subscribe_in(&editor, window, move |this, _, event: &EditorEvent, window, cx| {
             this.on_editor_event(id, event, window, cx)
         });
-        Tab { id, editor, note: None, opening: None, back: Vec::new(), forward: Vec::new(), save_task: None, _subscription: subscription }
+        Tab {
+            id,
+            editor,
+            note: None,
+            opening: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            save_task: None,
+            reveal: None,
+            _subscription: subscription,
+        }
     }
 
     pub(super) fn active_tab(&self) -> Option<&Tab> {
@@ -145,6 +157,25 @@ impl Workspace {
         self.load(id, path, true, cx);
     }
 
+    /// Opens a note and selects `range` of it, as a search hit.
+    pub(super) fn open_at(
+        &mut self,
+        path: String,
+        range: Option<std::ops::Range<usize>>,
+        open_in: OpenIn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = match (open_in, self.active_tab()) {
+            (OpenIn::Current, Some(tab)) => tab.id,
+            _ => self.add_tab(window, cx),
+        };
+        if let Some(tab) = self.tab_mut(id) {
+            tab.reveal = range;
+        }
+        self.load(id, path, true, cx);
+    }
+
     /// Reads a note into a tab. With `remember`, the note it showed can be gone back to.
     pub(super) fn load(&mut self, id: usize, path: String, remember: bool, cx: &mut Context<Self>) {
         self.save(id, false, cx);
@@ -176,8 +207,12 @@ impl Workspace {
                         twin.unwrap_or_else(|| (String::from_utf8_lossy(&file.bytes).into_owned(), file.modified));
                     let tab = this.tab_mut(id).expect("checked above");
                     tab.opening = None;
+                    let reveal = tab.reveal.take();
                     let version = tab.editor.update(cx, |editor, cx| {
                         editor.reset(&text, false, cx);
+                        if let Some(range) = reveal {
+                            editor.select_range(range, cx);
+                        }
                         editor.version()
                     });
                     tab.note = Some(OpenNote { path: path.clone(), modified, saved_version: version, saving: false, conflict: false });
@@ -224,7 +259,8 @@ impl Workspace {
             return;
         }
         let path = note.path.clone();
-        let bytes = editor.text().as_bytes().to_vec();
+        let text = editor.text().to_string();
+        let bytes = text.as_bytes().to_vec();
         let expected = (!force).then_some(note.modified);
         if let Some(note) = self.tab_mut(id).and_then(|tab| tab.note.as_mut()) {
             note.saving = true;
@@ -247,6 +283,8 @@ impl Workspace {
                             note.modified = modified;
                         }
                     }
+                    this.cache.put(path.clone(), &text, modified);
+                    this.cache_changed(cx);
                     if current != Some(version) {
                         this.schedule_save(id, cx);
                     }

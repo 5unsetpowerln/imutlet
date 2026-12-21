@@ -12,21 +12,26 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, ClickEvent, Context, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, MouseButton, MouseDownEvent,
-    SharedString, Task, Window, actions, div, prelude::*, px,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, MouseButton, MouseDownEvent,
+    SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use imutlet_remote::{Entry, Error, Fs, LocalFs, SshOptions, SshTarget, connect_ssh};
 
 use crate::editor::{ImageState, primary};
 use crate::theme::{self, color};
 use crate::ui::text_input::{Cancel, Confirm};
+use crate::ui::{TextInput, TextInputEvent};
 
+mod cache;
 mod files;
 mod links;
 mod picker;
+mod search;
 mod tabs;
 
+use cache::NoteCache;
 use files::{DragPreview, DraggedEntry, FileAction, Overlay};
+use search::NoteMatch;
 use tabs::{OpenIn, Pane};
 
 actions!(
@@ -44,7 +49,8 @@ actions!(
         GoForward,
         SplitRight,
         QuickSwitcher,
-        CommandPalette
+        CommandPalette,
+        SearchVault
     ]
 );
 
@@ -68,6 +74,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("t"), NewTab, None),
         KeyBinding::new(primary!("o"), QuickSwitcher, None),
         KeyBinding::new(primary!("p"), CommandPalette, None),
+        KeyBinding::new(primary!("shift-f"), SearchVault, None),
         KeyBinding::new(primary!("w"), CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
@@ -224,6 +231,13 @@ fn walk(fs: &dyn Fs) -> Vec<String> {
     files
 }
 
+/// What the left sidebar shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarMode {
+    Files,
+    Search,
+}
+
 struct Row {
     path: String,
     name: String,
@@ -255,13 +269,37 @@ pub struct Workspace {
     next_tab: usize,
     /// Notes opened lately, the latest first, for the quick switcher.
     recent: Vec<String>,
+    /// Every note's text, for search and the panes that list notes.
+    cache: NoteCache,
+    sidebar_mode: SidebarMode,
+    search_input: Entity<TextInput>,
+    search_results: Vec<NoteMatch>,
+    search_task: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(location: Location, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let search_input = cx.new(|cx| TextInput::new("Search the vault...", cx));
+        let search_subscription = cx.subscribe_in(&search_input, window, |this, _, event: &TextInputEvent, window, cx| {
+            match event {
+                TextInputEvent::Changed => this.run_search(cx),
+                TextInputEvent::Confirm { secondary, .. } => {
+                    if let Some(found) = this.search_results.first() {
+                        let open_in = if *secondary { OpenIn::NewTab } else { OpenIn::Current };
+                        let target = found.lines.first().and_then(|line| {
+                            line.ranges.first().map(|range| line.offset + range.start..line.offset + range.end)
+                        });
+                        this.open_at(found.path.clone(), target, open_in, window, cx);
+                    }
+                }
+                TextInputEvent::Cancel => this.restore_focus(window, cx),
+                TextInputEvent::Up | TextInputEvent::Down => {}
+            }
+        });
 
         let label = location.label();
         let (changes_tx, mut changes) = mpsc::unbounded::<Vec<String>>();
@@ -300,7 +338,13 @@ impl Workspace {
             pane: 0,
             next_tab: 0,
             recent: Vec::new(),
+            cache: NoteCache::default(),
+            sidebar_mode: SidebarMode::Files,
+            search_input,
+            search_results: Vec::new(),
+            search_task: None,
             _tasks: vec![connected],
+            _subscriptions: vec![search_subscription],
         };
         let tab = workspace.make_tab(window, cx);
         workspace.panes.push(Pane { tabs: vec![tab], active: 0 });
@@ -330,6 +374,7 @@ impl Workspace {
             for path in files {
                 this.index_file(path);
             }
+            this.fill_cache(cx);
             cx.notify();
         })
         .detach();
@@ -396,6 +441,7 @@ impl Workspace {
             self.load_dir(dir, cx);
         }
         self.reload_changed(&paths, cx);
+        self.refresh_cache(&paths, cx);
     }
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -495,49 +541,98 @@ impl Workspace {
                 })
         });
         let rows: Vec<_> = rows.collect();
+        let mode_button = |id: &'static str, label: &'static str, mode: SidebarMode, cx: &mut Context<Self>| {
+            let active = self.sidebar_mode == mode;
+            div()
+                .id(id)
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .text_size(px(12.))
+                .cursor_pointer()
+                .text_color(color(if active { theme::TEXT } else { theme::MUTED }))
+                .when(active, |style| style.bg(color(theme::BORDER)))
+                .hover(|style| style.text_color(color(theme::TEXT)))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if mode == SidebarMode::Search {
+                        this.focus_search(window, cx);
+                    } else {
+                        this.sidebar_mode = mode;
+                        cx.notify();
+                    }
+                }))
+        };
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .px(px(12.))
+            .pt(px(8.))
+            .pb(px(4.))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(13.))
+                    .text_color(color(theme::TEXT))
+                    .child(vault_name(&self.label)),
+            );
+        let modes = div()
+            .flex()
+            .flex_row()
+            .gap(px(2.))
+            .px(px(8.))
+            .pb(px(6.))
+            .child(mode_button("mode-files", "Files", SidebarMode::Files, cx))
+            .child(mode_button("mode-search", "Search", SidebarMode::Search, cx));
+        let body = match self.sidebar_mode {
+            SidebarMode::Search => self.render_search(cx).into_any_element(),
+            SidebarMode::Files => div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .child(header_button("new-note", "+ Note").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.start(FileAction::NewNote { dir: String::new() }, window, cx)
+                        })))
+                        .child(header_button("new-folder", "+ Folder").on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.start(FileAction::NewFolder { dir: String::new() }, window, cx),
+                        ))),
+                )
+                .child(
+                    div()
+                        .id("files")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .pb(px(40.))
+                        .on_mouse_down(MouseButton::Right, self.menu_listener(None, cx))
+                        .on_drop(cx.listener(|this, entry: &DraggedEntry, _, cx| this.drop_into(entry, "", cx)))
+                        .children(rows),
+                )
+                .into_any_element(),
+        };
         div()
-            .w(px(240.))
+            .w(px(260.))
             .h_full()
             .flex()
             .flex_col()
             .bg(color(theme::PANEL))
             .border_r_1()
             .border_color(color(theme::BORDER))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(12.))
-                    .py(px(6.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(13.))
-                            .text_color(color(theme::TEXT))
-                            .child(vault_name(&self.label)),
-                    )
-                    .child(header_button("new-note", "+ Note").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.start(FileAction::NewNote { dir: String::new() }, window, cx)
-                    })))
-                    .child(header_button("new-folder", "+ Folder").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.start(FileAction::NewFolder { dir: String::new() }, window, cx),
-                    ))),
-            )
-            .child(
-                div()
-                    .id("files")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .pb(px(40.))
-                    .on_mouse_down(MouseButton::Right, self.menu_listener(None, cx))
-                    .on_drop(cx.listener(|this, entry: &DraggedEntry, _, cx| this.drop_into(entry, "", cx)))
-                    .children(rows),
-            )
+            .child(header)
+            .child(modes)
+            .child(body)
     }
 }
 
@@ -613,6 +708,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &QuickSwitcher, window, cx| this.open_switcher(window, cx)))
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, _: &DeleteNote, window, cx| this.delete_active_note(window, cx)))
+            .on_action(cx.listener(|this, _: &SearchVault, window, cx| this.focus_search(window, cx)))
             .child(self.render_sidebar(cx))
             .child(
                 div()

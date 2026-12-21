@@ -258,6 +258,7 @@ impl Workspace {
             Ok(()) => {
                 this.overlay = None;
                 this.index_file(path.clone());
+                this.cache.put(path.clone(), "", 0);
                 this.reveal(&path, cx);
                 if let Some(id) = this.active_tab().map(|tab| tab.id) {
                     this.load(id, path, true, cx);
@@ -448,6 +449,7 @@ impl Workspace {
             self.expanded.insert(format!("{to}{}", &path[from.len()..]));
         }
         self.listings.retain(|dir, _| !inside(dir, from));
+        self.cache.moved(from, to);
         let follow = |path: &mut String| {
             if inside(path, from) {
                 *path = format!("{to}{}", &path[from.len()..]);
@@ -469,6 +471,8 @@ impl Workspace {
     /// Forgets a file or folder that left the vault.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         self.unindex(path);
+        self.cache.remove_inside(path);
+        self.cache_changed(cx);
         self.expanded.retain(|dir| !inside(dir, path));
         self.listings.retain(|dir, _| !inside(dir, path));
         self.load_dir(parent(path).to_string(), cx);
