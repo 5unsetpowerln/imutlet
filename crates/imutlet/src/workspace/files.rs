@@ -507,7 +507,12 @@ impl Workspace {
 
     /// Opens the folders above a path in the sidebar.
     fn reveal(&mut self, path: &str, cx: &mut Context<Self>) {
-        let mut dir = parent(path);
+        self.reveal_dir(parent(path), cx);
+    }
+
+    /// Opens a folder and the folders above it in the sidebar.
+    pub(super) fn reveal_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
+        let mut dir = dir;
         let mut dirs = Vec::new();
         while !dir.is_empty() {
             dirs.push(dir.to_string());

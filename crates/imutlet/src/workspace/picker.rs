@@ -12,7 +12,7 @@ use super::files::{FileAction, Overlay, file_name};
 use super::tabs::OpenIn;
 use super::{
     BookmarkNote, CloseTab, DeleteNote, OpenGraph, OpenSettings, OpenVault, ShowLocalGraph, ShowBookmarks, ToggleReadingView, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
-    MoveNote, Save, SplitRight, Workspace, join, parent,
+    MoveNote, RevealActiveFile, Save, SplitRight, Workspace, join, parent,
 };
 use crate::editor::{FoldAll, InsertLink, MoveLineDown, MoveLineUp, Redo, ToggleBold, ToggleCheckbox, ToggleCode, ToggleComment, ToggleHighlight, ToggleItalic, ToggleFold, ToggleStrikethrough, Undo, UnfoldAll};
 use crate::theme::{self, color, color_alpha};
@@ -93,6 +93,7 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Toggle checkbox status", Box::new(ToggleCheckbox)),
         ("Insert Markdown link", Box::new(InsertLink)),
         ("Move file to another folder", Box::new(MoveNote)),
+        ("Reveal file in navigation", Box::new(RevealActiveFile)),
         ("Toggle fold on the current line", Box::new(ToggleFold)),
         ("Fold all headings and lists", Box::new(FoldAll)),
         ("Unfold all headings and lists", Box::new(UnfoldAll)),

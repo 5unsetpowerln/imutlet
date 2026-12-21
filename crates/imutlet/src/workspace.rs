@@ -79,7 +79,8 @@ actions!(
         OpenVault,
         OpenGraph,
         ShowLocalGraph,
-        MoveNote
+        MoveNote,
+        RevealActiveFile
     ]
 );
 
@@ -865,6 +866,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenGraph, _, cx| this.open_graph(cx)))
             .on_action(cx.listener(|this, _: &ShowLocalGraph, _, cx| this.show_panel(Panel::Graph, cx)))
             .on_action(cx.listener(|this, _: &MoveNote, window, cx| this.open_folders(window, cx)))
+            .on_action(cx.listener(|this, _: &RevealActiveFile, _, cx| {
+                if let Some(path) = this.active_note().map(|note| note.path.clone()) {
+                    this.reveal_dir(parent(&path), cx);
+                    this.sidebar_mode = SidebarMode::Files;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowBookmarks, _, cx| {
                 this.sidebar_mode = SidebarMode::Bookmarks;
                 cx.notify();

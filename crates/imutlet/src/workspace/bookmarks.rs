@@ -118,15 +118,7 @@ impl Workspace {
                             this.open(open.clone(), open_in, window, cx);
                         } else {
                             // A folder: show it in the file tree.
-                            let mut dir = open.clone();
-                            loop {
-                                this.expanded.insert(dir.clone());
-                                this.load_dir(dir.clone(), cx);
-                                if dir.is_empty() {
-                                    break;
-                                }
-                                dir = parent(&dir).to_string();
-                            }
+                            this.reveal_dir(&open, cx);
                             this.sidebar_mode = SidebarMode::Files;
                             cx.notify();
                         }
