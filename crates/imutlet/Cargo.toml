@@ -16,5 +16,8 @@ imutlet_markdown = { path = "../markdown" }
 imutlet_remote = { path = "../remote" }
 imutlet_text = { path = "../text" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
