@@ -34,6 +34,8 @@ pub(super) struct Tab {
     pub save_task: Option<Task<()>>,
     /// Text to select once the note being read is shown, as a search hit.
     pub reveal: Option<std::ops::Range<usize>>,
+    /// The find bar over the note, when open.
+    pub find: Option<super::find::FindBar>,
     _subscription: Subscription,
 }
 
@@ -106,6 +108,7 @@ impl Workspace {
             forward: Vec::new(),
             save_task: None,
             reveal: None,
+            find: None,
             _subscription: subscription,
         }
     }
@@ -330,6 +333,9 @@ impl Workspace {
             EditorEvent::Changed => {
                 self.schedule_save(id, cx);
                 self.mirror(id, cx);
+                if self.tab(id).is_some_and(|tab| tab.find.is_some()) {
+                    self.update_find(id, false, cx);
+                }
                 cx.notify();
             }
             EditorEvent::OpenLink { target, wiki } => self.open_link(id, target, *wiki, cx),
@@ -658,9 +664,15 @@ impl Workspace {
 
     /// A tab's note, or, while it has none, what to do: an editor with no note behind
     /// it would take typing that is saved nowhere.
-    fn render_tab_body(&self, tab: Option<&Tab>) -> AnyElement {
+    fn render_tab_body(&self, tab: Option<&Tab>, cx: &mut Context<Self>) -> AnyElement {
         if let Some(tab) = tab.filter(|tab| tab.note.is_some()) {
-            return tab.editor.clone().into_any_element();
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(tab.find.as_ref().map(|bar| self.render_find_bar(tab.id, bar, cx)))
+                .child(div().flex_1().min_h(px(0.)).child(tab.editor.clone()))
+                .into_any_element();
         }
         let prompt = if self.fs.is_none() || tab.is_some_and(|tab| tab.opening.is_some()) {
             "Opening...".to_string()
@@ -701,7 +713,7 @@ impl Workspace {
                         }),
                     )
                     .child(self.render_tab_bar(index, pane, cx))
-                    .child(div().flex_1().overflow_hidden().child(self.render_tab_body(pane.tabs.get(pane.active))))
+                    .child(div().flex_1().overflow_hidden().child(self.render_tab_body(pane.tabs.get(pane.active), cx)))
             })
             .collect();
         div()

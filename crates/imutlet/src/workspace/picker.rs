@@ -11,7 +11,7 @@ use gpui::{
 use super::files::{FileAction, Overlay, file_name};
 use super::tabs::OpenIn;
 use super::{
-    CloseTab, DeleteNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
+    CloseTab, DeleteNote, FindInNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
     Save, SplitRight, Workspace, join,
 };
 use crate::editor::{Redo, ToggleBold, ToggleItalic, Undo};
@@ -60,6 +60,8 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Navigate forward", Box::new(GoForward)),
         ("Split right", Box::new(SplitRight)),
         ("Search the vault", Box::new(SearchVault)),
+        ("Find in note", Box::new(FindInNote)),
+        ("Replace in note", Box::new(ReplaceInNote)),
         ("Toggle right sidebar", Box::new(ToggleRightSidebar)),
         ("Show backlinks", Box::new(ShowBacklinks)),
         ("Show outgoing links", Box::new(ShowOutgoingLinks)),

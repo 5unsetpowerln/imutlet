@@ -161,6 +161,7 @@ pub(super) struct Layout {
     pub text_width: Pixels,
     pub lines: Vec<LineLayout>,
     pub selection: Vec<Bounds<Pixels>>,
+    pub marks: Vec<Bounds<Pixels>>,
     pub cursor: Option<Bounds<Pixels>>,
 }
 
@@ -253,11 +254,22 @@ impl Editor {
 
         let buffer = self.document.buffer();
         let mut selection_rects = Vec::new();
+        let mut mark_rects = Vec::new();
         let mut cursor = None;
         for line in &lines {
             let row_start = buffer.line_start(line.row);
             let row_end = row_start + buffer.line(line.row).len();
             let width = text_width - line.style.indent;
+            let first_mark = self.marks.partition_point(|mark| mark.end <= row_start);
+            for mark in self.marks[first_mark..].iter().take_while(|mark| mark.start <= row_end) {
+                if mark.is_empty() || mark.end <= row_start {
+                    continue;
+                }
+                let start = line.display.display_offset(mark.start.max(row_start) - row_start);
+                let end = line.display.display_offset(mark.end.min(row_end) - row_start);
+                let rects = range_rects(&line.wrapped, start, end, line.line_height(), false, width);
+                mark_rects.extend(rects.into_iter().map(|rect| rect + line.text_origin));
+            }
             if !range.is_empty() && range.start <= row_end && range.end > row_start {
                 let start = line.display.display_offset(range.start.max(row_start) - row_start);
                 let end = line.display.display_offset(range.end.min(row_end) - row_start);
@@ -273,7 +285,7 @@ impl Editor {
             }
         }
 
-        Rc::new(Layout { bounds, text_left, text_width, lines, selection: selection_rects, cursor })
+        Rc::new(Layout { bounds, text_left, text_width, lines, selection: selection_rects, marks: mark_rects, cursor })
     }
 
     fn layout_row(
@@ -688,6 +700,9 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
             window.paint_quad(fill(rule, color(theme::BORDER)));
         }
         let _ = line.wrapped.paint_background(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
+    }
+    for rect in &layout.marks {
+        window.paint_quad(fill(*rect, color_alpha(theme::FIND_MATCH)));
     }
     for rect in &layout.selection {
         window.paint_quad(fill(*rect, color_alpha(theme::SELECTION)));

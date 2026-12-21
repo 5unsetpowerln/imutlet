@@ -28,6 +28,8 @@ pub const HIGHLIGHT_BACKGROUND: u32 = 0xf9e2af55;
 pub const QUOTE_BAR: u32 = 0x585b70;
 pub const QUOTE_TEXT: u32 = 0xbac2de;
 pub const SELECTION: u32 = 0x89b4fa44;
+/// Matches of the find bar, behind the text.
+pub const FIND_MATCH: u32 = 0xfab38740;
 pub const CURSOR: u32 = 0xf5e0dc;
 pub const ERROR: u32 = 0xf38ba8;
 

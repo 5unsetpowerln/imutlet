@@ -188,6 +188,8 @@ pub struct Editor {
     images: HashMap<String, ImageState>,
     /// Images found by the analysis and not yet asked for.
     wanted_images: Vec<(String, bool)>,
+    /// Ranges painted behind the text, as the find bar's matches.
+    marks: Vec<Range<usize>>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -217,6 +219,7 @@ impl Editor {
             last_layout: None,
             images: HashMap::new(),
             wanted_images: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -264,6 +267,16 @@ impl Editor {
         self.document.edit_many(edits);
         self.marked = None;
         cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn selected_range(&self) -> Range<usize> {
+        self.document.selection().range()
+    }
+
+    /// Paints ranges of the text behind it, until set again.
+    pub fn set_marks(&mut self, marks: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        self.marks = marks;
         cx.notify();
     }
 

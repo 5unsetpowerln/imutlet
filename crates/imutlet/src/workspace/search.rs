@@ -92,7 +92,7 @@ fn parse(query: &str) -> Vec<Term> {
 
 /// The text with its case folded, and for each byte of the folded text (and its
 /// end) the offset in the original it came from.
-fn fold(text: &str) -> (String, Vec<usize>) {
+pub(super) fn fold(text: &str) -> (String, Vec<usize>) {
     let mut folded = String::with_capacity(text.len());
     let mut map = Vec::with_capacity(text.len() + 1);
     for (offset, c) in text.char_indices() {

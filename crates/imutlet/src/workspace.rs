@@ -24,6 +24,7 @@ use crate::ui::{TextInput, TextInputEvent};
 
 mod cache;
 mod files;
+mod find;
 mod links;
 mod panels;
 mod picker;
@@ -53,6 +54,8 @@ actions!(
         QuickSwitcher,
         CommandPalette,
         SearchVault,
+        FindInNote,
+        ReplaceInNote,
         ToggleRightSidebar,
         ShowBacklinks,
         ShowOutgoingLinks,
@@ -82,6 +85,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("o"), QuickSwitcher, None),
         KeyBinding::new(primary!("p"), CommandPalette, None),
         KeyBinding::new(primary!("shift-f"), SearchVault, None),
+        KeyBinding::new(primary!("f"), FindInNote, None),
+        KeyBinding::new(primary!("h"), ReplaceInNote, None),
         KeyBinding::new(primary!("w"), CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
@@ -723,6 +728,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, _: &DeleteNote, window, cx| this.delete_active_note(window, cx)))
             .on_action(cx.listener(|this, _: &SearchVault, window, cx| this.focus_search(window, cx)))
+            .on_action(cx.listener(|this, _: &FindInNote, window, cx| this.open_find(false, window, cx)))
+            .on_action(cx.listener(|this, _: &ReplaceInNote, window, cx| this.open_find(true, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleRightSidebar, _, cx| {
                 this.right_sidebar = !this.right_sidebar;
                 cx.notify();
