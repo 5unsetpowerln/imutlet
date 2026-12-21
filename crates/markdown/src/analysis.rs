@@ -2,6 +2,7 @@ use std::ops::{BitOr, Range, RangeInclusive};
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
+use crate::properties::{PropertyLine, property_line};
 use crate::{BULLET, TASK_DONE, TASK_OPEN};
 
 /// Inline styles, combined as bit flags because they nest (a link in bold in a quote).
@@ -24,6 +25,8 @@ impl Style {
     /// A bullet glyph or the number of an ordered list item.
     pub const LIST_MARKER: Style = Style(1 << 10);
     pub const QUOTE: Style = Style(1 << 11);
+    /// The key of a front matter property.
+    pub const PROPERTY: Style = Style(1 << 12);
 
     pub fn contains(self, other: Style) -> bool {
         self.0 & other.0 == other.0
@@ -163,6 +166,16 @@ pub struct TaskRef {
     pub checked: bool,
 }
 
+/// A front matter line's place in the box of properties it is drawn as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PropertyRow {
+    /// The opening `---`, shown as the box's label.
+    Open,
+    Body,
+    /// The closing `---`, hidden.
+    Close,
+}
+
 /// What one source line looks like. Ranges are byte ranges relative to the line start.
 #[derive(Clone, Debug, Default)]
 pub struct LineInfo {
@@ -170,6 +183,8 @@ pub struct LineInfo {
     pub quote_depth: u8,
     /// The callout this line belongs to, when its quote opens with `[!kind]`.
     pub callout: Option<CalloutLine>,
+    /// Where the line sits in the box of properties front matter is drawn as.
+    pub property_row: Option<PropertyRow>,
     /// The table this line belongs to, as an index into `Analysis::tables`.
     pub table: Option<usize>,
     /// The code block this line belongs to, as an index into `Analysis::code_blocks`.
@@ -406,6 +421,7 @@ impl Analyzer<'_> {
                 for row in rows.clone() {
                     self.lines[row].kind = LineKind::Frontmatter;
                 }
+                self.properties(rows.clone());
                 self.frontmatter = Some(rows);
                 self.in_code_block = true;
             }
@@ -569,6 +585,68 @@ impl Analyzer<'_> {
             self.span(line.start + prefix..line.end, Style::QUOTE);
         }
         self.callout(range);
+    }
+
+    /// Front matter is drawn as a box of properties while the cursor is outside it:
+    /// the opening `---` is the box's label and the closing one is hidden, keys are
+    /// muted, the colon gives way to a wider space, a list's items are joined by
+    /// commas, quotes, brackets and dashes are hidden, and tags look like tags.
+    fn properties(&mut self, rows: RangeInclusive<usize>) {
+        let (first, last) = (*rows.start(), *rows.end());
+        let mut tags = false;
+        for row in rows {
+            let line = self.line_range(row);
+            let text = &self.text[line];
+            let info = &mut self.lines[row];
+            if row == first {
+                info.property_row = Some(PropertyRow::Open);
+                info.replacements.push((0..text.len(), "Properties"));
+                continue;
+            }
+            if row == last && matches!(text.trim_end(), "---" | "...") {
+                info.property_row = Some(PropertyRow::Close);
+                info.hidden.push(0..text.len());
+                continue;
+            }
+            info.property_row = Some(PropertyRow::Body);
+            match property_line(text) {
+                PropertyLine::Entry { key, colon, values, .. } => {
+                    tags = matches!(&text[key.clone()], "tags" | "tag");
+                    info.spans.push((key, Style::PROPERTY));
+                    info.replacements.push((colon..colon + 1, "\u{2002}"));
+                    let mut at = colon + 1;
+                    for (index, value) in values.into_iter().enumerate() {
+                        if value.start > at {
+                            if index == 0 {
+                                info.hidden.push(at..value.start);
+                            } else {
+                                info.replacements.push((at..value.start, ", "));
+                            }
+                        }
+                        at = value.end;
+                        if tags {
+                            info.spans.push((value, Style::TAG));
+                        }
+                    }
+                    if at < text.len() {
+                        info.hidden.push(at..text.len());
+                    }
+                }
+                PropertyLine::Item { dash, value } => {
+                    let start = value.as_ref().map_or(text.len(), |value| value.start);
+                    info.hidden.push(dash..start);
+                    if let Some(value) = value {
+                        if value.end < text.len() {
+                            info.hidden.push(value.end..text.len());
+                        }
+                        if tags {
+                            info.spans.push((value, Style::TAG));
+                        }
+                    }
+                }
+                PropertyLine::Other => {}
+            }
+        }
     }
 
     /// A quote whose first line opens with `[!kind]` is a callout: the marker is

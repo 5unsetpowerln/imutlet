@@ -185,3 +185,19 @@ fn callouts_hide_their_marker_and_title_the_quote() {
     assert_eq!(shown(text, &analysis, 3).text, "Tip");
     assert_eq!(analysis.lines[6].callout, None);
 }
+
+#[test]
+fn front_matter_shows_as_properties_until_edited() {
+    let text = "---\ntitle: \"A plan\"\ntags: [work, idea]\naliases:\n  - P1\n---\n# Plan";
+    let analysis = analyze(text);
+    assert_eq!(shown(text, &analysis, 0).text, "Properties");
+    assert_eq!(shown(text, &analysis, 1).text, "title\u{2002}A plan");
+    let tags = shown(text, &analysis, 2);
+    assert_eq!(tags.text, "tags\u{2002}work, idea");
+    assert_eq!(styled(&tags, Style::TAG), vec!["work", "idea"]);
+    assert_eq!(styled(&tags, Style::PROPERTY), vec!["tags"]);
+    assert_eq!(shown(text, &analysis, 4).text, "  P1");
+    assert_eq!(shown(text, &analysis, 5).text, "");
+    assert_eq!(raw(text, &analysis, 2).text, "tags: [work, idea]");
+    assert_eq!(analysis.lines[6].kind, LineKind::Heading(1));
+}

@@ -3,6 +3,8 @@
 
 use pulldown_cmark::{Event, MetadataBlockKind, Options, Parser, Tag, TagEnd};
 
+use crate::properties::{Property, parse_properties};
+
 /// A heading of a note.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Heading {
@@ -97,32 +99,42 @@ pub fn tags(text: &str) -> Vec<String> {
     tags
 }
 
+/// Splits a property's values, a list's as they are and a single value at `separators`.
+fn property_values(properties: &[Property], keys: &[&str], separators: &[char]) -> Vec<String> {
+    let mut values = Vec::new();
+    for property in properties.iter().filter(|property| keys.contains(&property.key.as_str())) {
+        for value in &property.values {
+            if property.list {
+                values.push(value.trim_start_matches('#').to_string());
+            } else {
+                values.extend(value.split(separators).map(|piece| piece.trim().trim_start_matches('#')).filter(|piece| !piece.is_empty()).map(str::to_string));
+            }
+        }
+    }
+    values
+}
+
 /// The `tags` of YAML front matter: `tags: [a, b]`, `tags: a b`, or a list of
 /// `- a` lines under `tags:`.
 fn front_matter_tags(yaml: &str) -> Vec<String> {
-    let mut tags = Vec::new();
-    let mut in_list = false;
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if in_list {
-            if let Some(item) = trimmed.strip_prefix("- ") {
-                tags.push(item.trim().trim_matches(['"', '\'']).to_string());
-                continue;
-            }
-            in_list = false;
-        }
-        let Some(value) = trimmed.strip_prefix("tags:").or_else(|| trimmed.strip_prefix("tag:")) else {
-            continue;
-        };
-        let value = value.trim();
-        if value.is_empty() {
-            in_list = true;
-        } else {
-            let value = value.trim_start_matches('[').trim_end_matches(']');
-            tags.extend(value.split([',', ' ']).map(|tag| tag.trim().trim_matches(['"', '\''])).filter(|tag| !tag.is_empty()).map(str::to_string));
-        }
+    property_values(&parse_properties(yaml), &["tags", "tag"], &[',', ' '])
+}
+
+/// The note's front matter as properties, or none when it has no front matter.
+pub fn properties(text: &str) -> Vec<Property> {
+    let mut parser = Parser::new_ext(text, options());
+    if !matches!(parser.next(), Some(Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)))) {
+        return Vec::new();
     }
-    tags
+    match parser.next() {
+        Some(Event::Text(yaml)) => parse_properties(&yaml),
+        _ => Vec::new(),
+    }
+}
+
+/// The other names the note goes by, from `aliases` (or `alias`) in its front matter.
+pub fn aliases(text: &str) -> Vec<String> {
+    property_values(&properties(text), &["aliases", "alias"], &[','])
 }
 
 #[cfg(test)]
@@ -140,6 +152,13 @@ mod tests {
     fn finds_tags_outside_code() {
         let text = "#start of line and #project/alpha, #\u{65e5}\u{672c}\n\n`#incode` #123 x#no\n\n```\n#fenced\n```\n#start again\n";
         assert_eq!(tags(text), vec!["start", "project/alpha", "\u{65e5}\u{672c}"]);
+    }
+
+    #[test]
+    fn reads_aliases_from_front_matter() {
+        assert_eq!(aliases("---\naliases:\n  - First name\n  - Other\n---\nText"), vec!["First name", "Other"]);
+        assert_eq!(aliases("---\nalias: One, Two words\n---\n"), vec!["One", "Two words"]);
+        assert_eq!(aliases("No front matter\naliases: x"), Vec::<String>::new());
     }
 
     #[test]

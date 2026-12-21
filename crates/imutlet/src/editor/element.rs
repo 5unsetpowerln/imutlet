@@ -17,7 +17,7 @@ use gpui::{
     UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size,
 };
 use imutlet_highlight::Token;
-use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, LineInfo, LineKind, Style, TASK_OPEN, display_line};
+use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, LineInfo, LineKind, PropertyRow, Style, TASK_OPEN, display_line};
 
 use super::embed::{EmbedLayout, layout_embed};
 use super::table::{TableRow, callout_color};
@@ -105,7 +105,13 @@ fn unscaled_row_style(info: &LineInfo, active: bool) -> RowStyle {
         // An inactive opening fence shows only the language, small; a closing one is a thin strip.
         LineKind::FenceOpen => RowStyle { font_size: px(11.), line_height: px(22.), ..code },
         LineKind::FenceClose => RowStyle { font_size: px(6.), line_height: px(8.), ..code },
-        LineKind::Frontmatter => RowStyle { color: theme::MUTED, ..code },
+        LineKind::Frontmatter if active => RowStyle { color: theme::MUTED, ..code },
+        // Away from the cursor, front matter is a box of properties under a small label.
+        LineKind::Frontmatter => match info.property_row {
+            Some(PropertyRow::Open) => RowStyle { color: theme::MUTED, font_size: px(12.), line_height: px(26.), indent: base.indent + px(CODE_INSET), ..base },
+            Some(PropertyRow::Close) => RowStyle { font_size: px(6.), line_height: px(10.), ..base },
+            _ => RowStyle { indent: base.indent + px(CODE_INSET), ..base },
+        },
         LineKind::Table | LineKind::TableDelimiter if active => {
             RowStyle { mono: true, font_size: px(CODE_SIZE), line_height: px(CODE_SIZE * 1.6), ..base }
         }
@@ -210,6 +216,8 @@ impl Editor {
         let mut hasher = DefaultHasher::new();
         self.document.buffer().line(row).hash(&mut hasher);
         (active, kind_code(&info.kind), info.quote_depth, info.images.len()).hash(&mut hasher);
+        // Lines alike in text can differ in the syntax drawn around them.
+        (info.property_row, info.spans.len(), info.hidden.len(), info.replacements.len()).hash(&mut hasher);
         f32::from(width).to_bits().hash(&mut hasher);
         theme::text_scale().to_bits().hash(&mut hasher);
         hasher.finish()
@@ -530,6 +538,9 @@ impl Editor {
                 if span.contains(Style::TAG) {
                     hex = theme::TAG;
                 }
+                if span.contains(Style::PROPERTY) {
+                    hex = theme::MUTED;
+                }
                 // Glyphs standing for syntax: bullets in the accent, a callout's
                 // default title in the callout's colour.
                 if span.contains(Style::LIST_MARKER) && style.color == theme::TEXT {
@@ -748,6 +759,10 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
         let quote_left = layout.text_left + px(line.quote_depth as f32 * QUOTE_INDENT);
         if line.style.code_background {
             let block = Bounds::from_corners(point(quote_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
+            window.paint_quad(fill(block, color(theme::CODE_BACKGROUND)));
+        }
+        if line.kind == LineKind::Frontmatter && !line.active {
+            let block = Bounds::from_corners(point(layout.text_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
             window.paint_quad(fill(block, color(theme::CODE_BACKGROUND)));
         }
         if let Some(callout) = line.callout {

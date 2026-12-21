@@ -8,15 +8,17 @@ mod display;
 mod links;
 mod list;
 mod meta;
+mod properties;
 
 pub use analysis::{
-    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, ImageRef, LineInfo, LineKind, LinkRef, Style, TableBlock, TaskRef,
+    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, ImageRef, LineInfo, LineKind, LinkRef, PropertyRow, Style, TableBlock, TaskRef,
     analyze,
 };
 pub use display::{DisplayLine, display_line};
 pub use links::{LinkSpan, links};
 pub use list::{ListContinuation, continue_line};
-pub use meta::{Heading, headings, tag_length, tags};
+pub use meta::{Heading, aliases, headings, properties, tag_length, tags};
+pub use properties::{Property, PropertyLine, parse_properties, property_line};
 
 /// The glyph shown instead of a bullet list marker.
 pub const BULLET: &str = "\u{2022}";
