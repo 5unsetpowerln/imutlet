@@ -24,6 +24,54 @@ enum Term {
     Path(String),
     File(String),
     Tag(String),
+    /// `/pattern/`, case ignored.
+    Regex(Pattern),
+    /// `line:(a b)`: words that must all be on one line.
+    Line(Vec<String>),
+    /// `task:(a b)`, `task-todo:`, `task-done:`: words on one task line, which must
+    /// be open or done when `done` says so.
+    Task { words: Vec<String>, done: Option<bool> },
+}
+
+/// A regular expression, compared by how it is written.
+#[derive(Clone, Debug)]
+struct Pattern(regex::Regex);
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for Pattern {}
+
+/// Whether a line is a task, and whether it is done.
+fn task_state(line: &str) -> Option<bool> {
+    let rest = line.trim_start();
+    let rest = rest.strip_prefix(['-', '*', '+']).or_else(|| {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0).then(|| rest[digits..].strip_prefix(['.', ')'])).flatten()
+    })?;
+    let mark = rest.strip_prefix(" [")?.chars().next()?;
+    rest[2 + mark.len_utf8()..].starts_with(']').then_some(mark != ' ')
+}
+
+/// The ranges of `words` on the first lines of `folded` holding all of them, as
+/// ranges of the original text, on lines that `fits`.
+fn on_one_line(folded: &str, map: &[usize], words: &[String], fits: impl Fn(&str) -> bool) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    for line in folded.split_inclusive('\n') {
+        let here = start;
+        start += line.len();
+        if !fits(line) || !words.iter().all(|word| line.contains(word.as_str())) {
+            continue;
+        }
+        for word in words {
+            found.extend(line.match_indices(word.as_str()).map(|(at, part)| map[here + at]..map[here + at + part.len()]));
+        }
+    }
+    found
 }
 
 /// A note to search: its path, text and tags.
@@ -56,6 +104,34 @@ fn parse(query: &str) -> Vec<Term> {
     let mut terms = Vec::new();
     let mut rest = query.trim();
     while !rest.is_empty() {
+        // "/pattern/" up to the next "/" followed by a space or the end.
+        if let Some(pattern) = rest.strip_prefix('/') {
+            let end = pattern.match_indices('/').map(|(at, _)| at).find(|&at| pattern[at + 1..].is_empty() || pattern[at + 1..].starts_with(' '));
+            if let Some(end) = end {
+                if let Ok(regex) = regex::RegexBuilder::new(&pattern[..end]).case_insensitive(true).build() {
+                    terms.push(Term::Regex(Pattern(regex)));
+                }
+                rest = pattern[end + 1..].trim_start();
+                continue;
+            }
+        }
+        let group = ["line:", "task:", "task-todo:", "task-done:"].iter().find_map(|prefix| rest.strip_prefix(prefix).map(|value| (*prefix, value)));
+        if let Some((prefix, value)) = group {
+            let (inside, remaining) = match value.strip_prefix('(') {
+                Some(inside) => inside.split_once(')').unwrap_or((inside, "")),
+                None => value.split_once(char::is_whitespace).unwrap_or((value, "")),
+            };
+            rest = remaining.trim_start();
+            let words: Vec<String> = inside.split_whitespace().map(|word| fold(word.trim_matches('"')).0).collect();
+            terms.push(match prefix {
+                "line:" if !words.is_empty() => Term::Line(words),
+                "line:" => continue,
+                "task:" => Term::Task { words, done: None },
+                "task-todo:" => Term::Task { words, done: Some(false) },
+                _ => Term::Task { words, done: Some(true) },
+            });
+            continue;
+        }
         let (negated, after) = match rest.strip_prefix('-') {
             Some(after) if !after.is_empty() && !after.starts_with(' ') => (true, after),
             _ => (false, rest),
@@ -157,6 +233,36 @@ fn search_note(path: &str, text: &str, tags: &[String], terms: &[Term]) -> Optio
                 tagged
             }
             Term::Not(value) => !folded.contains(value.as_str()),
+            Term::Regex(Pattern(regex)) => {
+                let found: Vec<Range<usize>> = regex.find_iter(text).filter(|found| !found.is_empty()).map(|found| found.range()).collect();
+                let any = !found.is_empty();
+                matches.extend(found);
+                any
+            }
+            Term::Line(words) => {
+                let found = on_one_line(&folded, &map, words, |_| true);
+                let any = !found.is_empty();
+                matches.extend(found);
+                any
+            }
+            Term::Task { words, done } => {
+                let found = on_one_line(&folded, &map, words, |line| task_state(line).is_some_and(|state| done.is_none_or(|done| done == state)));
+                // A task with no words asked for is marked as a whole line.
+                let any = !found.is_empty() || words.is_empty() && folded.lines().any(|line| task_state(line).is_some_and(|state| done.is_none_or(|done| done == state)));
+                if words.is_empty() {
+                    let mut start = 0;
+                    for line in folded.split_inclusive('\n') {
+                        let here = start;
+                        start += line.len();
+                        if task_state(line).is_some_and(|state| done.is_none_or(|done| done == state)) {
+                            let end = here + line.trim_end_matches('\n').len();
+                            matches.push(map[here]..map[end]);
+                        }
+                    }
+                }
+                matches.extend(found);
+                any
+            }
             Term::Text(value) => {
                 let found: Vec<Range<usize>> =
                     folded.match_indices(value.as_str()).map(|(at, part)| map[at]..map[at + part.len()]).collect();
@@ -302,6 +408,22 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hits(text: &str, query: &str) -> Option<Vec<String>> {
+        let note = search_note("n.md", text, &[], &parse(query))?;
+        Some(note.lines.iter().map(|line| line.text.clone()).collect())
+    }
+
+    #[test]
+    fn finds_regular_expressions_lines_and_tasks() {
+        assert_eq!(hits("Our Plans here\nnothing", "/pl[a-z]+s/"), Some(vec!["Our Plans here".to_string()]));
+        assert_eq!(hits("alpha\nbeta", "line:(alpha beta)"), None);
+        assert_eq!(hits("alpha and beta\nbeta", "line:(alpha beta)"), Some(vec!["alpha and beta".to_string()]));
+        let tasks = "- [ ] buy milk\n- [x] buy bread\nmilk plain";
+        assert_eq!(hits(tasks, "task-todo:milk"), Some(vec!["- [ ] buy milk".to_string()]));
+        assert_eq!(hits(tasks, "task-done:milk"), None);
+        assert_eq!(hits(tasks, "task-done:"), Some(vec!["- [x] buy bread".to_string()]));
+    }
 
     fn notes() -> Vec<Searchable> {
         let note = |path: &str, text: &str, tags: &[&str]| {
