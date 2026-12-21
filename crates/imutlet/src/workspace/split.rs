@@ -1,0 +1,295 @@
+//! The notes area split into panes side by side and one above another: a tree of
+//! splits whose leaves are the workspace's panes, with dividers that resize them.
+
+use gpui::{
+    AppContext, Context, CursorStyle, Div, DragMoveEvent, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+};
+use serde::{Deserialize, Serialize};
+
+use super::Workspace;
+use super::resize::NoPreview;
+use super::tabs::Pane;
+use crate::theme::{self, color};
+
+/// The weight of a child that has not been resized; a split's children share its
+/// space in proportion to their weights.
+const EVEN: u32 = 1000;
+/// A pane is not made smaller than this along its split.
+const MIN_PANE: f32 = 120.;
+/// The width of a divider, which takes the drag.
+const DIVIDER: f32 = 5.;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) enum Node {
+    /// A pane, by its index in the workspace's panes.
+    Pane(usize),
+    /// Children side by side, or one above another when `vertical`, each with its
+    /// weight.
+    Split { vertical: bool, children: Vec<(Node, u32)> },
+}
+
+impl Node {
+    /// The panes `0..count` side by side.
+    pub fn row(count: usize) -> Node {
+        if count <= 1 {
+            return Node::Pane(0);
+        }
+        Node::Split { vertical: false, children: (0..count).map(|index| (Node::Pane(index), EVEN)).collect() }
+    }
+
+    fn panes(&self, out: &mut Vec<usize>) {
+        match self {
+            Node::Pane(index) => out.push(*index),
+            Node::Split { children, .. } => children.iter().for_each(|(child, _)| child.panes(out)),
+        }
+    }
+
+    /// Whether the leaves are the panes `0..count`, each once.
+    pub fn fits(&self, count: usize) -> bool {
+        let mut panes = Vec::new();
+        self.panes(&mut panes);
+        panes.sort_unstable();
+        panes == (0..count).collect::<Vec<_>>()
+    }
+
+    /// Puts the pane `new` after `pane`, beside it or below it: in `pane`'s split when
+    /// that goes the same way, sharing `pane`'s room, else in a new split in its place.
+    pub fn split(&mut self, pane: usize, new: usize, vertical: bool) -> bool {
+        match self {
+            Node::Pane(index) if *index == pane => {
+                *self = Node::Split { vertical, children: vec![(Node::Pane(pane), EVEN), (Node::Pane(new), EVEN)] };
+                true
+            }
+            Node::Pane(_) => false,
+            Node::Split { vertical: direction, children } => {
+                if *direction == vertical
+                    && let Some(at) = children.iter().position(|(child, _)| *child == Node::Pane(pane))
+                {
+                    let half = (children[at].1 / 2).max(1);
+                    children[at].1 = children[at].1.saturating_sub(half).max(1);
+                    children.insert(at + 1, (Node::Pane(new), half));
+                    return true;
+                }
+                children.iter_mut().any(|(child, _)| child.split(pane, new, vertical))
+            }
+        }
+    }
+
+    /// Takes a pane away and numbers the panes after it one less; a split left with
+    /// one child becomes that child.
+    pub fn remove(&mut self, pane: usize) {
+        match self {
+            Node::Pane(index) => {
+                if *index > pane {
+                    *index -= 1;
+                }
+            }
+            Node::Split { children, .. } => {
+                children.retain(|(child, _)| *child != Node::Pane(pane));
+                children.iter_mut().for_each(|(child, _)| child.remove(pane));
+                if children.len() == 1 {
+                    *self = children.pop().expect("one child").0;
+                }
+            }
+        }
+    }
+
+    fn first(&self) -> usize {
+        match self {
+            Node::Pane(index) => *index,
+            Node::Split { children, .. } => children[0].0.first(),
+        }
+    }
+
+    fn last(&self) -> usize {
+        match self {
+            Node::Pane(index) => *index,
+            Node::Split { children, .. } => children[children.len() - 1].0.last(),
+        }
+    }
+
+    /// The pane nearest to `pane` in its split: the closest of the child before it,
+    /// else of the child after it.
+    pub fn neighbour(&self, pane: usize) -> Option<usize> {
+        let Node::Split { children, .. } = self else {
+            return None;
+        };
+        if let Some(at) = children.iter().position(|(child, _)| *child == Node::Pane(pane)) {
+            return match at {
+                0 => children.get(1).map(|(child, _)| child.first()),
+                _ => Some(children[at - 1].0.last()),
+            };
+        }
+        children.iter().find_map(|(child, _)| child.neighbour(pane))
+    }
+
+    fn node_mut(&mut self, path: &[usize]) -> Option<&mut Node> {
+        match path.split_first() {
+            None => Some(self),
+            Some((first, rest)) => match self {
+                Node::Split { children, .. } => children.get_mut(*first)?.0.node_mut(rest),
+                Node::Pane(_) => None,
+            },
+        }
+    }
+}
+
+/// A divider being dragged: the split it is in, by the child indices that lead to
+/// it, and the child before it.
+pub(super) struct DraggedDivider {
+    path: Vec<usize>,
+    index: usize,
+}
+
+fn divider(vertical: bool, path: Vec<usize>, index: usize) -> impl IntoElement {
+    let id = SharedString::from(format!("divider-{path:?}-{index}"));
+    let line = div().bg(color(theme::BORDER)).when(vertical, |line| line.h(px(1.)).w_full()).when(!vertical, |line| line.w(px(1.)).h_full());
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .justify_center()
+        .items_center()
+        .bg(color(theme::BACKGROUND))
+        .when(vertical, |strip| strip.flex_col().h(px(DIVIDER)).w_full().cursor(CursorStyle::ResizeUpDown))
+        .when(!vertical, |strip| strip.flex_row().w(px(DIVIDER)).h_full().cursor(CursorStyle::ResizeLeftRight))
+        .child(line)
+        .on_drag(DraggedDivider { path, index }, |_, _, _, cx| cx.new(|_| NoPreview))
+}
+
+impl Workspace {
+    /// Opens a pane right of the focused one, or below it, showing the same note.
+    pub(super) fn split_pane(&mut self, vertical: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.active_note().map(|note| note.path.clone());
+        let tab = self.make_tab(window, cx);
+        let id = tab.id;
+        let new = self.panes.len();
+        self.panes.push(Pane { tabs: vec![tab], active: 0 });
+        self.pane_tree.split(self.pane, new, vertical);
+        self.pane = new;
+        if let Some(path) = path {
+            self.load(id, path, false, cx);
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// Takes away a pane that is not the last; the focus goes to its neighbour when it
+    /// had it.
+    pub(super) fn remove_pane(&mut self, index: usize) {
+        let neighbour = self.pane_tree.neighbour(index).unwrap_or(0);
+        self.panes.remove(index);
+        self.pane_tree.remove(index);
+        let renumber = |pane: usize| if pane > index { pane - 1 } else { pane };
+        self.pane = if self.pane == index { renumber(neighbour) } else { renumber(self.pane) };
+        self.pane = self.pane.min(self.panes.len() - 1);
+    }
+
+    /// Moves a divider to the pointer, keeping both panes beside it usable.
+    fn drag_divider(&mut self, path: &[usize], event: &DragMoveEvent<DraggedDivider>, cx: &mut Context<Self>) {
+        let (dragged, index) = {
+            let drag = event.drag(cx);
+            (drag.path.clone(), drag.index)
+        };
+        if dragged != path {
+            return;
+        }
+        let Some(Node::Split { vertical, children }) = self.pane_tree.node_mut(path) else {
+            return;
+        };
+        if index + 1 >= children.len() {
+            return;
+        }
+        let bounds = event.bounds;
+        let position = event.event.position;
+        let (start, size, at) = if *vertical {
+            (bounds.top(), bounds.size.height, position.y)
+        } else {
+            (bounds.left(), bounds.size.width, position.x)
+        };
+        // The room the children share, without the dividers between them.
+        let room = f32::from(size) - DIVIDER * (children.len() - 1) as f32;
+        if room <= 0. {
+            return;
+        }
+        let total: u32 = children.iter().map(|(_, weight)| weight).sum();
+        let per_pixel = total as f32 / room;
+        let before: u32 = children[..index].iter().map(|(_, weight)| weight).sum();
+        let pair = children[index].1 + children[index + 1].1;
+        let least = (MIN_PANE * per_pixel).ceil() as u32;
+        if pair < 2 * least {
+            return;
+        }
+        let offset = f32::from(at - start) - DIVIDER * index as f32 - DIVIDER / 2.;
+        let wanted = (offset * per_pixel).round() as i64 - before as i64;
+        let first = (wanted.max(least as i64) as u32).min(pair - least);
+        children[index].1 = first;
+        children[index + 1].1 = pair - first;
+        cx.notify();
+    }
+
+    /// The element of a node of the pane tree, to be sized by its parent.
+    pub(super) fn render_node(&self, node: &Node, path: Vec<usize>, cx: &mut Context<Self>) -> Div {
+        match node {
+            Node::Pane(index) => match self.panes.get(*index) {
+                Some(pane) => self.render_pane(*index, pane, cx),
+                None => div(),
+            },
+            Node::Split { vertical, children } => {
+                let vertical = *vertical;
+                let own = path.clone();
+                let mut split = div()
+                    .flex()
+                    .when(vertical, |split| split.flex_col())
+                    .when(!vertical, |split| split.flex_row())
+                    .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DraggedDivider>, _, cx| this.drag_divider(&own, event, cx)));
+                for (index, (child, weight)) in children.iter().enumerate() {
+                    if index > 0 {
+                        split = split.child(divider(vertical, path.clone(), index - 1));
+                    }
+                    let mut child_path = path.clone();
+                    child_path.push(index);
+                    let mut element = self.render_node(child, child_path, cx).flex_basis(px(0.)).min_w(px(0.)).min_h(px(0.));
+                    element.style().flex_grow = Some(*weight as f32);
+                    element.style().flex_shrink = Some(1.);
+                    split = split.child(element);
+                }
+                split
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_and_removes_panes() {
+        let mut tree = Node::Pane(0);
+        assert!(tree.split(0, 1, false));
+        assert!(tree.split(1, 2, true));
+        assert_eq!(
+            tree,
+            Node::Split {
+                vertical: false,
+                children: vec![
+                    (Node::Pane(0), EVEN),
+                    (Node::Split { vertical: true, children: vec![(Node::Pane(1), EVEN), (Node::Pane(2), EVEN)] }, EVEN)
+                ]
+            }
+        );
+        assert!(tree.fits(3));
+        // A split the same way shares the pane's room.
+        assert!(tree.split(0, 3, false));
+        assert_eq!(tree.neighbour(2), Some(1));
+        assert_eq!(tree.neighbour(0), Some(3));
+        tree.remove(2);
+        assert_eq!(tree, Node::Split { vertical: false, children: vec![(Node::Pane(0), 500), (Node::Pane(2), 500), (Node::Pane(1), EVEN)] });
+        tree.remove(0);
+        tree.remove(0);
+        assert_eq!(tree, Node::Pane(0));
+        assert!(!Node::row(2).fits(3));
+    }
+}

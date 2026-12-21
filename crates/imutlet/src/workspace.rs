@@ -38,6 +38,7 @@ mod resize;
 mod search;
 mod session;
 mod settings_view;
+mod split;
 mod suggest;
 mod tabs;
 
@@ -61,6 +62,7 @@ actions!(
         GoBack,
         GoForward,
         SplitRight,
+        SplitDown,
         QuickSwitcher,
         CommandPalette,
         SearchVault,
@@ -342,8 +344,10 @@ pub struct Workspace {
     /// Every file of the vault by its name, for links and embeds that name a file
     /// wherever it is (`[[Note]]`, `![[image.png]]`).
     index: HashMap<String, Vec<String>>,
-    /// The note area: panes side by side, each with tabs.
+    /// The note area's panes, each with tabs.
     panes: Vec<Pane>,
+    /// How the panes are arranged, side by side and one above another.
+    pane_tree: split::Node,
     /// The pane that takes what is opened.
     pane: usize,
     /// The layout kept in the vault, read and waiting for the next render to open it.
@@ -440,6 +444,7 @@ impl Workspace {
             expanded: HashSet::new(),
             index: HashMap::new(),
             panes: Vec::new(),
+            pane_tree: split::Node::Pane(0),
             pane: 0,
             restore: None,
             layout_signature: None,
@@ -852,7 +857,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle_tab(-1, cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(false, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_back(true, cx)))
-            .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split_right(window, cx)))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split_pane(false, window, cx)))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split_pane(true, window, cx)))
             .on_action(cx.listener(|this, _: &QuickSwitcher, window, cx| this.open_switcher(window, cx)))
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, _: &DeleteNote, window, cx| this.delete_active_note(window, cx)))

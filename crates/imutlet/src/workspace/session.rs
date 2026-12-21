@@ -27,6 +27,8 @@ pub(super) struct SavedPane {
 pub(super) struct SavedLayout {
     pub panes: Vec<SavedPane>,
     pub pane: usize,
+    /// How the panes are arranged; side by side when missing.
+    pub tree: Option<super::split::Node>,
     /// The widths of the left and right sidebars, in pixels.
     pub sidebar_width: Option<u32>,
     pub panel_width: Option<u32>,
@@ -45,6 +47,7 @@ impl Workspace {
                 })
                 .collect(),
             pane: self.pane,
+            tree: Some(self.pane_tree.clone()),
             sidebar_width: Some(self.sidebar_width.round() as u32),
             panel_width: Some(self.panel_width.round() as u32),
         }
@@ -131,6 +134,7 @@ impl Workspace {
             panes.push(pane);
         }
         self.pane = layout.pane.min(panes.len() - 1);
+        self.pane_tree = layout.tree.filter(|tree| tree.fits(panes.len())).unwrap_or_else(|| super::split::Node::row(panes.len()));
         self.panes = panes;
         for (id, path) in loads {
             self.load(id, path, false, cx);
@@ -149,6 +153,7 @@ mod tests {
         let layout = SavedLayout {
             panes: vec![SavedPane { tabs: vec![Some("a.md".into()), None], active: 1 }, SavedPane { tabs: vec![Some("b.md".into())], active: 0 }],
             pane: 1,
+            tree: Some(super::super::split::Node::row(2)),
             sidebar_width: Some(300),
             panel_width: None,
         };

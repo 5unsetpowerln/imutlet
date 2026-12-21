@@ -689,10 +689,7 @@ impl Workspace {
         }
         if pane.tabs.is_empty() {
             if self.panes.len() > 1 {
-                self.panes.remove(pane_index);
-                if self.pane >= pane_index {
-                    self.pane = self.pane.saturating_sub(1);
-                }
+                self.remove_pane(pane_index);
             } else {
                 let tab = self.make_tab(window, cx);
                 self.panes[pane_index].tabs.push(tab);
@@ -721,10 +718,7 @@ impl Workspace {
                 pane.active = pane.active.saturating_sub(1);
             }
             if pane.tabs.is_empty() {
-                self.panes.remove(pane_index);
-                if self.pane >= pane_index {
-                    self.pane = self.pane.saturating_sub(1);
-                }
+                self.remove_pane(pane_index);
             }
         }
         self.refocus = true;
@@ -750,20 +744,6 @@ impl Workspace {
         let pane = &mut self.panes[self.pane];
         let count = pane.tabs.len() as isize;
         pane.active = (pane.active as isize + step).rem_euclid(count) as usize;
-        self.refocus = true;
-        cx.notify();
-    }
-
-    /// Opens a pane to the right of the focused one, showing the same note.
-    pub(super) fn split_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.active_note().map(|note| note.path.clone());
-        let tab = self.make_tab(window, cx);
-        let id = tab.id;
-        self.panes.insert(self.pane + 1, Pane { tabs: vec![tab], active: 0 });
-        self.pane += 1;
-        if let Some(path) = path {
-            self.load(id, path, false, cx);
-        }
         self.refocus = true;
         cx.notify();
     }
@@ -885,37 +865,29 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(super) fn render_panes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let panes: Vec<_> = self
-            .panes
-            .iter()
-            .enumerate()
-            .map(|(index, pane)| {
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .when(index > 0, |style| style.border_l_1().border_color(color(theme::BORDER)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            if this.pane != index {
-                                this.pane = index;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(self.render_tab_bar(index, pane, cx))
-                    .child(div().flex_1().overflow_hidden().child(self.render_tab_body(pane.tabs.get(pane.active), cx)))
-            })
-            .collect();
+    /// A pane: its tab bar over its active tab.
+    pub(super) fn render_pane(&self, index: usize, pane: &Pane, cx: &mut Context<Self>) -> gpui::Div {
         div()
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    if this.pane != index {
+                        this.pane = index;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(self.render_tab_bar(index, pane, cx))
+            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(self.render_tab_body(pane.tabs.get(pane.active), cx)))
+    }
+
+    pub(super) fn render_panes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_node(&self.pane_tree, Vec::new(), cx)
             .flex_1()
             .min_h(px(0.))
-            .flex()
-            .flex_row()
+            .min_w(px(0.))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _: &MouseDownEvent, _, cx| this.go_back(false, cx)),
@@ -924,7 +896,6 @@ impl Workspace {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _: &MouseDownEvent, _, cx| this.go_back(true, cx)),
             )
-            .children(panes)
     }
 
     pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
