@@ -118,6 +118,21 @@ fn word_count(text: &str) -> usize {
     words
 }
 
+/// The text after the note's front matter, or all of it when it has none.
+fn without_front_matter(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
+        return text;
+    };
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if matches!(line.trim_end(), "---" | "...") {
+            return &rest[offset..];
+        }
+    }
+    text
+}
+
 impl Workspace {
     pub(super) fn make_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Tab {
         let id = self.next_tab;
@@ -887,7 +902,8 @@ impl Workspace {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_reading(cx)))
         });
         let counts = self.active_tab().filter(|tab| tab.note.is_some()).map(|tab| {
-            let text = tab.editor.read(cx).text();
+            // The front matter is not part of what the note says.
+            let text = without_front_matter(tab.editor.read(cx).text());
             let words = word_count(text);
             let characters = text.chars().filter(|c| !c.is_whitespace()).count();
             format!("{words} words  {characters} characters")
@@ -919,7 +935,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{heading_offset, section, word_count};
+    use super::{heading_offset, section, without_front_matter, word_count};
 
     #[test]
     fn embeds_the_section_under_a_heading() {
@@ -942,5 +958,7 @@ mod tests {
         assert_eq!(word_count("Hello, world! It's fine."), 4);
         assert_eq!(word_count("\u{65e5}\u{672c}\u{8a9e} and text"), 5);
         assert_eq!(word_count(""), 0);
+        assert_eq!(word_count(without_front_matter("---\ntitle: x\ntags: [a, b]\n---\n# Plan\n\nBody text.")), 3);
+        assert_eq!(without_front_matter("---\nnot closed"), "---\nnot closed");
     }
 }
