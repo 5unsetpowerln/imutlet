@@ -501,7 +501,17 @@ impl Editor {
             .filter(|marked| marked.start >= row_start && marked.end <= row_start + row_len)
             .map(|marked| marked.start - row_start..marked.end - row_start);
 
+        // Links that lead to no file are drawn dimmed.
+        let dimmed: Vec<Range<usize>> = info
+            .links
+            .iter()
+            .filter(|link| self.unresolved.contains(link.target.split('#').next().unwrap_or_default()))
+            .map(|link| display.display_offset(link.range.start)..display.display_offset(link.range.end))
+            .collect();
         let mut boundaries = vec![0, display.text.len()];
+        for range in &dimmed {
+            boundaries.extend([range.start, range.end]);
+        }
         let mut offset = 0;
         for (len, _) in &display.runs {
             offset += len;
@@ -556,7 +566,8 @@ impl Editor {
                     hex = theme::INLINE_CODE;
                 }
                 if span.contains(Style::LINK) {
-                    hex = theme::LINK;
+                    let unresolved = dimmed.iter().any(|range| range.start <= start && end <= range.end);
+                    hex = if unresolved { theme::MUTED } else { theme::LINK };
                 }
                 if span.contains(Style::TAG) {
                     hex = theme::TAG;

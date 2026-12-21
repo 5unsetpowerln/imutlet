@@ -795,6 +795,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_layout(window, cx);
         self.watch_layout(cx);
+        self.update_unresolved(cx);
         if let Some(graph) = self.graph.as_mut().filter(|graph| graph.needs_focus) {
             graph.needs_focus = false;
             if let Some(focus) = graph.focus_handle.clone() {

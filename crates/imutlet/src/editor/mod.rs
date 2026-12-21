@@ -238,6 +238,8 @@ pub struct Editor {
     folds: Vec<(usize, String)>,
     /// Which rows the last layout hid in folds.
     hidden: Vec<bool>,
+    /// Link targets (without a heading) that lead to no file, drawn dimmed.
+    unresolved: std::collections::HashSet<String>,
     heights: HashMap<u64, Pixels>,
     /// Column widths of the tables drawn as grids, by table.
     table_columns: HashMap<usize, table::TableColumns>,
@@ -278,6 +280,7 @@ impl Editor {
             hovered_link: None,
             folds: Vec::new(),
             hidden: Vec::new(),
+            unresolved: Default::default(),
             heights: HashMap::new(),
             table_columns: HashMap::new(),
             last_layout: None,
@@ -325,6 +328,14 @@ impl Editor {
     pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.document.selection().range();
         self.edit(range, text, EditKind::Other, window, cx);
+    }
+
+    /// Sets which link targets lead to no file, to draw them dimmed.
+    pub fn set_unresolved(&mut self, unresolved: std::collections::HashSet<String>, cx: &mut Context<Self>) {
+        if unresolved != self.unresolved {
+            self.unresolved = unresolved;
+            cx.notify();
+        }
     }
 
     /// Inserts text where `position` (in the window) falls in the text, as one undo

@@ -28,6 +28,10 @@ pub(super) struct OpenNote {
 pub(super) struct Tab {
     pub id: usize,
     pub editor: Entity<Editor>,
+    /// What the editor's unresolved links were last worked out from: the note, its
+    /// text's version (which starts again for each note), and the vault's file names
+    /// and notes.
+    pub unresolved_key: Option<(String, u64, usize, u64)>,
     pub note: Option<OpenNote>,
     /// The note being read into this tab.
     pub opening: Option<String>,
@@ -118,6 +122,41 @@ fn word_count(text: &str) -> usize {
     words
 }
 
+impl Workspace {
+    /// Tells the editor of each shown tab which of its links lead to no file, worked
+    /// out again when its text, the notes or the files change.
+    pub(super) fn update_unresolved(&mut self, cx: &mut Context<Self>) {
+        let files = (self.index.len(), self.cache.version);
+        let shown: Vec<usize> = self.panes.iter().filter_map(|pane| pane.tabs.get(pane.active)).map(|tab| tab.id).collect();
+        for id in shown {
+            let Some(tab) = self.tab(id).filter(|tab| tab.note.is_some()) else {
+                continue;
+            };
+            let editor = tab.editor.clone();
+            let key = (tab.path().unwrap_or_default().to_string(), editor.read(cx).version(), files.0, files.1);
+            if tab.unresolved_key.as_ref() == Some(&key) {
+                continue;
+            }
+            let dir = tab.path().map_or("", parent).to_string();
+            let mut unresolved = std::collections::HashSet::new();
+            for span in imutlet_markdown::links(editor.read(cx).text()) {
+                let target = &span.target;
+                if span.embed || target.is_empty() || target.contains("://") || target.starts_with("mailto:") {
+                    continue;
+                }
+                let path = self.resolve(&dir, &with_extension(target), span.wiki);
+                if !self.is_file(&path) {
+                    unresolved.insert(target.clone());
+                }
+            }
+            editor.update(cx, |editor, cx| editor.set_unresolved(unresolved, cx));
+            if let Some(tab) = self.tab_mut(id) {
+                tab.unresolved_key = Some(key);
+            }
+        }
+    }
+}
+
 /// The text after the note's front matter, or all of it when it has none.
 fn without_front_matter(text: &str) -> &str {
     let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
@@ -146,6 +185,7 @@ impl Workspace {
             editor,
             note: None,
             opening: None,
+            unresolved_key: None,
             back: Vec::new(),
             forward: Vec::new(),
             save_task: None,
