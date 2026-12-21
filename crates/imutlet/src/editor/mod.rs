@@ -258,6 +258,15 @@ impl Editor {
         self.edit(range, text, EditKind::Other, window, cx);
     }
 
+    /// Applies edits made to the note from outside, such as links written again after
+    /// a file moved, as one undo step. Ranges are in the text before any of them.
+    pub fn apply_edits(&mut self, edits: Vec<(Range<usize>, String)>, cx: &mut Context<Self>) {
+        self.document.edit_many(edits);
+        self.marked = None;
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
     fn refresh_analysis(&mut self) {
         let version = self.document.version();
         if self.analysis_version == Some(version) {

@@ -22,6 +22,7 @@ use crate::theme::{self, color};
 use crate::ui::text_input::{Cancel, Confirm};
 
 mod files;
+mod links;
 
 use files::{FileAction, Overlay};
 
@@ -150,6 +151,27 @@ fn image_state(path: &str, bytes: Vec<u8>) -> ImageState {
 /// The local time now as YYYYMMDDHHMMSS, which names pasted images.
 fn timestamp() -> String {
     chrono::Local::now().format("%Y%m%d%H%M%S").to_string()
+}
+
+/// The vault path a link or embed in a note of folder `here` points at. A wiki target
+/// names a file anywhere in the vault (the one with the shortest path wins, as when
+/// a link names a file alone); any other target is relative to the note's folder.
+fn resolve_in(index: &HashMap<String, Vec<String>>, here: &str, target: &str, wiki: bool) -> String {
+    if wiki {
+        let name = target.rsplit('/').next().unwrap_or_default();
+        let suffix = format!("/{target}");
+        let found = index
+            .get(name)
+            .and_then(|paths| paths.iter().filter(|path| *path == target || path.ends_with(&suffix)).min_by_key(|path| path.len()));
+        if let Some(path) = found {
+            return path.clone();
+        }
+    }
+    let target = percent_decode(target);
+    match target.strip_prefix('/') {
+        Some(from_root) => normalize(from_root),
+        None => normalize(&join(here, &target)),
+    }
 }
 
 /// Every file of the vault, by walking its folders (hidden ones left out).
@@ -420,29 +442,9 @@ impl Workspace {
         }
     }
 
-    /// The vault path a link or embed in the open note points at. A wiki target names
-    /// a file anywhere in the vault (the one with the shortest path wins, as when
-    /// a link names a file alone); any other target is relative to the note's folder.
+    /// The vault path a link or embed in the open note points at.
     fn resolve(&self, target: &str, wiki: bool) -> String {
-        let here = self.note.as_ref().map_or("", |note| parent(&note.path));
-        if wiki {
-            let name = target.rsplit('/').next().unwrap_or_default();
-            let suffix = format!("/{target}");
-            let found = self.index.get(name).and_then(|paths| {
-                paths
-                    .iter()
-                    .filter(|path| *path == target || path.ends_with(&suffix))
-                    .min_by_key(|path| path.len())
-            });
-            if let Some(path) = found {
-                return path.clone();
-            }
-        }
-        let target = percent_decode(target);
-        match target.strip_prefix('/') {
-            Some(from_root) => normalize(from_root),
-            None => normalize(&join(here, &target)),
-        }
+        resolve_in(&self.index, self.note.as_ref().map_or("", |note| parent(&note.path)), target, wiki)
     }
 
     fn on_editor_event(&mut self, event: &EditorEvent, window: &mut Window, cx: &mut Context<Self>) {

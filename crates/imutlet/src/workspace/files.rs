@@ -305,7 +305,9 @@ impl Workspace {
                         }
                     }
                     this.overlay = None;
+                    let before = this.index.clone();
                     this.moved(&from, &to, cx);
+                    this.relink(from.clone(), to.clone(), before, cx);
                     this.refocus = true;
                     if this.editor.read(cx).version() != this.note.as_ref().map_or(0, |note| note.saved_version) {
                         this.schedule_save(cx);
