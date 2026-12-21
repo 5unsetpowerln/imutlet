@@ -18,6 +18,7 @@ fn edits_a_file_over_ssh() {
     let options = SshOptions {
         extra_args,
         server_binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_imutlet-server"))),
+        ..Default::default()
     };
     let fs = connect_ssh(&target, &options).unwrap();
     assert!(fs.location().starts_with(&target.label()), "{}", fs.location());
