@@ -9,7 +9,8 @@ use gpui::{
 use imutlet_remote::Error;
 
 use super::links::with_extension;
-use super::files::DraggedEntry;
+use super::files::{DragPreview, DraggedEntry};
+use super::split::DraggedTab;
 use super::{AUTOSAVE_DELAY, PRIMARY, Workspace, conflict_message, image_state, join, normalize, parent, timestamp};
 use crate::editor::{Editor, EditorEvent, ImageState};
 use crate::theme::{self, color};
@@ -594,10 +595,7 @@ impl Workspace {
             format!("{target}.md")
         };
         let path = self.resolve(&self.note_dir(id), &name, wiki);
-        if let Some(pane) = self.panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == id)) {
-            self.pane = pane;
-            self.panes[pane].active = self.panes[pane].tabs.iter().position(|tab| tab.id == id).unwrap_or(0);
-        }
+        self.show_tab(id);
         let file_name = path.rsplit('/').next().unwrap_or(&path);
         let exists = self.index.get(file_name).is_some_and(|paths| paths.contains(&path));
         if !exists && path.ends_with(".md") {
@@ -799,6 +797,16 @@ impl Workspace {
                         MouseButton::Middle,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_tab(id, window, cx)),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| this.show_tab_menu(id, event.position, cx)),
+                    )
+                    .on_drag(DraggedTab { id, title: tab.title() }, |tab, _, _, cx| cx.new(|_| DragPreview::new(tab.title.clone())))
+                    .drag_over::<DraggedTab>(|style, _, _, _| style.bg(color(theme::BORDER)))
+                    .on_drop(cx.listener(move |this, tab: &DraggedTab, _, cx| {
+                        cx.stop_propagation();
+                        this.move_tab(tab.id, pane_index, Some(index), cx);
+                    }))
             })
             .collect();
         div()
@@ -811,6 +819,7 @@ impl Workspace {
             .bg(color(theme::PANEL))
             .border_b_1()
             .border_color(color(theme::BORDER))
+            .on_drop(cx.listener(move |this, tab: &DraggedTab, _, cx| this.move_tab(tab.id, pane_index, None, cx)))
             .children(tabs)
             .child(
                 div()
@@ -880,7 +889,16 @@ impl Workspace {
                 }),
             )
             .child(self.render_tab_bar(index, pane, cx))
-            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(self.render_tab_body(pane.tabs.get(pane.active), cx)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(self.render_tab_body(pane.tabs.get(pane.active), cx))
+                    // Where a dragged tab can go.
+                    .when(cx.has_active_drag(), |body| body.children(self.drop_zones(index, cx))),
+            )
     }
 
     pub(super) fn render_panes(&self, cx: &mut Context<Self>) -> impl IntoElement {

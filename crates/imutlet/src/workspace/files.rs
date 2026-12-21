@@ -26,7 +26,18 @@ pub(super) enum FileAction {
 
 pub(super) struct Menu {
     position: Point<Pixels>,
-    items: Vec<(SharedString, FileAction)>,
+    items: Vec<(SharedString, MenuChoice)>,
+}
+
+/// What a menu item does.
+#[derive(Clone)]
+pub(super) enum MenuChoice {
+    File(FileAction),
+    /// Shows tab `id`'s note in a new pane right of its own, or below it.
+    Split { id: usize, vertical: bool },
+    CloseTab(usize),
+    /// Closes the other tabs of tab `id`'s pane.
+    CloseOthers(usize),
 }
 
 pub(super) struct Prompt {
@@ -134,24 +145,58 @@ impl Workspace {
         let mut items = Vec::new();
         match path {
             Some((path, true)) => {
-                items.push(("New note".into(), FileAction::NewNote { dir: path.clone() }));
-                items.push(("New folder".into(), FileAction::NewFolder { dir: path.clone() }));
-                items.push((self.bookmark_label(&path), FileAction::ToggleBookmark { path: path.clone() }));
-                items.push(("Rename...".into(), FileAction::Rename { path: path.clone(), is_dir: true }));
-                items.push(("Delete".into(), FileAction::Delete { path, is_dir: true }));
+                items.push(("New note".into(), MenuChoice::File(FileAction::NewNote { dir: path.clone() })));
+                items.push(("New folder".into(), MenuChoice::File(FileAction::NewFolder { dir: path.clone() })));
+                items.push((self.bookmark_label(&path), MenuChoice::File(FileAction::ToggleBookmark { path: path.clone() })));
+                items.push(("Rename...".into(), MenuChoice::File(FileAction::Rename { path: path.clone(), is_dir: true })));
+                items.push(("Delete".into(), MenuChoice::File(FileAction::Delete { path, is_dir: true })));
             }
             Some((path, false)) => {
-                items.push((self.bookmark_label(&path), FileAction::ToggleBookmark { path: path.clone() }));
-                items.push(("Rename...".into(), FileAction::Rename { path: path.clone(), is_dir: false }));
-                items.push(("Delete".into(), FileAction::Delete { path, is_dir: false }));
+                items.push((self.bookmark_label(&path), MenuChoice::File(FileAction::ToggleBookmark { path: path.clone() })));
+                items.push(("Rename...".into(), MenuChoice::File(FileAction::Rename { path: path.clone(), is_dir: false })));
+                items.push(("Delete".into(), MenuChoice::File(FileAction::Delete { path, is_dir: false })));
             }
             None => {
-                items.push(("New note".into(), FileAction::NewNote { dir: String::new() }));
-                items.push(("New folder".into(), FileAction::NewFolder { dir: String::new() }));
+                items.push(("New note".into(), MenuChoice::File(FileAction::NewNote { dir: String::new() })));
+                items.push(("New folder".into(), MenuChoice::File(FileAction::NewFolder { dir: String::new() })));
             }
         }
         self.overlay = Some(Overlay::Menu(Menu { position, items }));
         cx.notify();
+    }
+
+    pub(super) fn show_tab_menu(&mut self, id: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let items = vec![
+            ("Split right".into(), MenuChoice::Split { id, vertical: false }),
+            ("Split down".into(), MenuChoice::Split { id, vertical: true }),
+            ("Close".into(), MenuChoice::CloseTab(id)),
+            ("Close others".into(), MenuChoice::CloseOthers(id)),
+        ];
+        self.overlay = Some(Overlay::Menu(Menu { position, items }));
+        cx.notify();
+    }
+
+    fn choose(&mut self, choice: MenuChoice, window: &mut Window, cx: &mut Context<Self>) {
+        match choice {
+            MenuChoice::File(action) => self.start(action, window, cx),
+            MenuChoice::Split { id, vertical } => {
+                self.show_tab(id);
+                self.split_pane(vertical, window, cx);
+            }
+            MenuChoice::CloseTab(id) => self.close_tab(id, window, cx),
+            MenuChoice::CloseOthers(id) => {
+                let others: Vec<usize> = self
+                    .panes
+                    .iter()
+                    .find(|pane| pane.tabs.iter().any(|tab| tab.id == id))
+                    .map(|pane| pane.tabs.iter().map(|tab| tab.id).filter(|&other| other != id).collect())
+                    .unwrap_or_default();
+                for other in others {
+                    self.close_tab(other, window, cx);
+                }
+                self.show_tab(id);
+            }
+        }
     }
 
     fn bookmark_label(&self, path: &str) -> SharedString {
@@ -621,9 +666,9 @@ impl Workspace {
     }
 
     fn render_menu(&self, menu: &Menu, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = menu.items.iter().enumerate().map(|(index, (label, action))| {
-            let action = action.clone();
-            let danger = matches!(action, FileAction::Delete { .. });
+        let items = menu.items.iter().enumerate().map(|(index, (label, choice))| {
+            let choice = choice.clone();
+            let danger = matches!(choice, MenuChoice::File(FileAction::Delete { .. }));
             div()
                 .id(("menu-item", index))
                 .px(px(12.))
@@ -636,7 +681,7 @@ impl Workspace {
                 .child(label.clone())
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.overlay = None;
-                    this.start(action.clone(), window, cx);
+                    this.choose(choice.clone(), window, cx);
                 }))
         });
         deferred(
