@@ -18,7 +18,6 @@ pub const BORDER: u32 = 0x313244;
 pub const TEXT: u32 = 0xcdd6f4;
 pub const HEADING: u32 = 0xf2f4fd;
 pub const MUTED: u32 = 0x7f849c;
-pub const SUBTLE: u32 = 0x585b70;
 pub const LINK: u32 = 0x89b4fa;
 pub const TAG: u32 = 0xcba6f7;
 pub const ACCENT: u32 = 0xf5c2e7;

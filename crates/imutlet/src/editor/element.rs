@@ -34,6 +34,7 @@ const QUOTE_INDENT: f32 = 18.;
 const NEWLINE_WIDTH: f32 = 7.;
 const IMAGE_GAP: f32 = 8.;
 const MAX_IMAGE_HEIGHT: f32 = 640.;
+const NOTE_SIZE: f32 = 13.;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RowStyle {
@@ -126,6 +127,8 @@ pub(super) struct LineLayout {
     label: Option<ShapedLine>,
     /// The images the line embeds, under its text.
     images: Vec<(Bounds<Pixels>, Arc<Image>)>,
+    /// Why an embedded image is not shown, where it would be.
+    notes: Vec<(Point<Pixels>, ShapedLine)>,
 }
 
 impl LineLayout {
@@ -308,19 +311,49 @@ impl Editor {
             quote_depth: info.quote_depth,
             label,
             images: Vec::new(),
+            notes: Vec::new(),
         };
         line.bottom = text_origin.y + line.text_height() + style.pad_bottom;
         let column = f32::from(text_width - style.indent);
-        for image in &info.images {
-            let Some(ImageState::Ready { image, width, height }) = self.images.get(&image.source) else {
-                continue;
-            };
-            let scale = (column / width).min(MAX_IMAGE_HEIGHT / height).min(1.);
-            let size = size(px(width * scale), px(height * scale));
-            let origin = point(text_origin.x, line.bottom + px(IMAGE_GAP / 2.));
-            line.images.push((Bounds::new(origin, size), image.clone()));
-            line.bottom = origin.y + size.height + px(IMAGE_GAP / 2.);
+        let states: Vec<&ImageState> = info
+            .images
+            .iter()
+            .filter_map(|image| self.images.get(&image.source))
+            .filter(|state| !matches!(state, ImageState::Loading))
+            .collect();
+        // A line that is only an embed (its syntax hidden) shows the image in its place.
+        let mut y = if !active && !states.is_empty() && line.display.text.trim().is_empty() {
+            text_origin.y
+        } else {
+            line.bottom
+        };
+        for state in states {
+            match state {
+                ImageState::Ready { image, width, height } => {
+                    let scale = (column / width).min(MAX_IMAGE_HEIGHT / height).min(1.);
+                    let size = size(px(width * scale), px(height * scale));
+                    let origin = point(text_origin.x, y + px(IMAGE_GAP / 2.));
+                    line.images.push((Bounds::new(origin, size), image.clone()));
+                    y = origin.y + size.height + px(IMAGE_GAP / 2.);
+                }
+                ImageState::Failed(reason) => {
+                    let text = format!("Image not shown: {reason}");
+                    let run = TextRun {
+                        len: text.len(),
+                        font: text_font(),
+                        color: color(theme::MUTED),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = window.text_system().shape_line(text.into(), px(NOTE_SIZE), &[run], None);
+                    line.notes.push((point(text_origin.x, y), shaped));
+                    y += px(NOTE_SIZE * LINE_SPACING);
+                }
+                ImageState::Loading => {}
+            }
         }
+        line.bottom = y;
         line
     }
 
@@ -641,6 +674,9 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
     }
     for line in &layout.lines {
         let _ = line.wrapped.paint(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
+        for (origin, note) in &line.notes {
+            let _ = note.paint(*origin, px(NOTE_SIZE * LINE_SPACING), TextAlign::Left, None, window, cx);
+        }
         if let Some(label) = &line.label {
             let x = layout.text_left + layout.text_width - label.width() - px(10.);
             let _ = label.paint(point(x, line.top + px(3.)), px(16.), TextAlign::Left, None, window, cx);
