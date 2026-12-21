@@ -100,7 +100,12 @@ pub struct TextInput {
     selecting: bool,
     /// The line last painted and where, to place clicks.
     last: Option<(ShapedLine, Point<Pixels>)>,
+    /// Whether the text is shown as dots and kept off the clipboard, for a password.
+    masked: bool,
 }
+
+/// What stands for each character of a masked text.
+const MASK: char = '\u{2022}';
 
 impl EventEmitter<TextInputEvent> for TextInput {}
 
@@ -120,7 +125,30 @@ impl TextInput {
             scroll_x: px(0.),
             selecting: false,
             last: None,
+            masked: false,
         }
+    }
+
+    pub fn set_masked(&mut self, masked: bool) {
+        self.masked = masked;
+    }
+
+    /// Where an offset in the text is in the line shown.
+    fn shown_offset(&self, offset: usize) -> usize {
+        if !self.masked {
+            return offset;
+        }
+        let text = self.document.text();
+        text[..offset.min(text.len())].chars().count() * MASK.len_utf8()
+    }
+
+    /// Where an offset in the line shown is in the text.
+    fn text_offset(&self, shown: usize) -> usize {
+        if !self.masked {
+            return shown;
+        }
+        let text = self.document.text();
+        text.char_indices().nth(shown / MASK.len_utf8()).map_or(text.len(), |(offset, _)| offset)
     }
 
     pub fn text(&self) -> &str {
@@ -190,14 +218,14 @@ impl TextInput {
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let range = self.document.selection().range();
-        if !range.is_empty() {
+        if !range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.document.text()[range].to_string()));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.document.selection().range();
-        if !range.is_empty() {
+        if !range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.document.text()[range.clone()].to_string()));
             self.edit(range, "", EditKind::Other, window, cx);
         }
@@ -215,7 +243,7 @@ impl TextInput {
         if self.document.text().is_empty() {
             return Some(0);
         }
-        Some(line.closest_index_for_x(position.x - origin.x).min(self.document.text().len()))
+        Some(self.text_offset(line.closest_index_for_x(position.x - origin.x)).min(self.document.text().len()))
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -421,8 +449,8 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let (line, origin) = self.last.as_ref()?;
         let range = self.document.buffer().range_from_utf16(&range_utf16);
-        let start = line.x_for_index(range.start.min(line.len()));
-        let end = line.x_for_index(range.end.min(line.len()));
+        let start = line.x_for_index(self.shown_offset(range.start).min(line.len()));
+        let end = line.x_for_index(self.shown_offset(range.end).min(line.len()));
         Some(Bounds::from_corners(
             point(origin.x + start, origin.y),
             point(origin.x + end.max(start + px(1.)), origin.y + px(LINE_HEIGHT)),
@@ -483,7 +511,13 @@ impl Element for TextInputElement {
         self.input.update(cx, |input, _| {
             let text = input.document.text().to_string();
             let empty = text.is_empty();
-            let shown: SharedString = if empty { input.placeholder.clone() } else { text.into() };
+            let shown: SharedString = if empty {
+                input.placeholder.clone()
+            } else if input.masked {
+                MASK.to_string().repeat(text.chars().count()).into()
+            } else {
+                text.into()
+            };
             let run = |len: usize, underline: bool| TextRun {
                 len,
                 font: text_font(),
@@ -492,7 +526,7 @@ impl Element for TextInputElement {
                 underline: underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(color(theme::TEXT)), wavy: false }),
                 strikethrough: None,
             };
-            let runs = match input.marked.clone().filter(|_| !empty) {
+            let runs = match input.marked.clone().filter(|_| !empty && !input.masked) {
                 Some(marked) => [run(marked.start, false), run(marked.len(), true), run(shown.len() - marked.end, false)]
                     .into_iter()
                     .filter(|run| run.len > 0)
@@ -502,7 +536,7 @@ impl Element for TextInputElement {
             let line = window.text_system().shape_line(shown, px(FONT_SIZE), &runs, None);
 
             let selection = input.document.selection();
-            let head_x = if empty { px(0.) } else { line.x_for_index(selection.head) };
+            let head_x = if empty { px(0.) } else { line.x_for_index(input.shown_offset(selection.head)) };
             // Keep the cursor in view, with a little room after it.
             let width = bounds.size.width;
             if head_x - input.scroll_x > width - px(2.) {
@@ -517,8 +551,8 @@ impl Element for TextInputElement {
             let range = selection.range();
             let selection = (!range.is_empty() && !empty).then(|| {
                 Bounds::from_corners(
-                    point(origin.x + line.x_for_index(range.start), origin.y),
-                    point(origin.x + line.x_for_index(range.end), origin.y + px(LINE_HEIGHT)),
+                    point(origin.x + line.x_for_index(input.shown_offset(range.start)), origin.y),
+                    point(origin.x + line.x_for_index(input.shown_offset(range.end)), origin.y + px(LINE_HEIGHT)),
                 )
             });
             let cursor = Bounds::from_corners(

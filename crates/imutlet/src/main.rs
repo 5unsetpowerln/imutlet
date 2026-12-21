@@ -1,3 +1,4 @@
+mod askpass;
 mod editor;
 mod fork;
 mod settings;
@@ -106,6 +107,10 @@ pub fn bind_all_keys(cx: &mut App) {
 }
 
 fn main() {
+    // Run by ssh to ask the user something: no window of its own.
+    if let Some(code) = askpass::run_if_asked() {
+        std::process::exit(code);
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {

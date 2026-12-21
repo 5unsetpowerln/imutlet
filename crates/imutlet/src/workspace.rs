@@ -23,6 +23,7 @@ use crate::ui::text_input::{Cancel, Confirm};
 use crate::ui::{TextInput, TextInputEvent};
 
 pub use hotkeys::apply_hotkeys;
+mod ask;
 mod bookmarks;
 mod cache;
 mod daily;
@@ -348,6 +349,10 @@ pub struct Workspace {
     panes: Vec<Pane>,
     /// How the panes are arranged, side by side and one above another.
     pane_tree: split::Node,
+    /// Where ssh's questions come from while this window's vault is remote.
+    _askpass: Option<crate::askpass::Session>,
+    /// Questions from ssh waiting for the one shown to be answered.
+    questions: std::collections::VecDeque<crate::askpass::Question>,
     /// The pane that takes what is opened.
     pane: usize,
     /// The layout kept in the vault, read and waiting for the next render to open it.
@@ -388,7 +393,23 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(location: Location, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut location: Location, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // What ssh asks while it connects is asked in this window.
+        let mut askpass = None;
+        if let Location::Ssh(_, options) = &mut location
+            && let Some((session, mut questions)) = crate::askpass::session()
+        {
+            options.askpass = session.askpass();
+            askpass = Some(session);
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(question) = questions.next().await {
+                    if this.update_in(cx, |this, window, cx| this.ask(question, window, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let vault = location.recent();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -445,6 +466,8 @@ impl Workspace {
             index: HashMap::new(),
             panes: Vec::new(),
             pane_tree: split::Node::Pane(0),
+            _askpass: askpass,
+            questions: Default::default(),
             pane: 0,
             restore: None,
             layout_signature: None,

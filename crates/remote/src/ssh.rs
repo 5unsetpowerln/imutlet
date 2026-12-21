@@ -4,8 +4,9 @@
 //! same OS and CPU as this one, the local binary is uploaded through ssh's stdin.
 //! Then `ssh -T` starts it, and its stdin and stdout become the connection.
 //!
-//! ssh runs with BatchMode, so it never waits on a password prompt that a GUI cannot
-//! show: keys (or an agent) and `~/.ssh/config` do the authentication.
+//! What ssh asks (a password, a key's passphrase, whether to trust a host key) goes to
+//! the askpass program given in the options; without one, ssh runs with BatchMode and
+//! only keys, an agent and `~/.ssh/config` can authenticate.
 
 use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
@@ -67,8 +68,19 @@ impl SshTarget {
     }
 }
 
+/// A program that ssh runs to ask the user something, with the question as its
+/// argument; it prints the answer, or exits with a failure to cancel.
+#[derive(Clone, Debug)]
+pub struct Askpass {
+    pub program: PathBuf,
+    /// More environment for ssh and so for the program.
+    pub env: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SshOptions {
+    /// Where ssh's questions go; with none, ssh may not ask anything.
+    pub askpass: Option<Askpass>,
     /// More arguments for every ssh command, such as `-i KEY` or `-F CONFIG`.
     pub extra_args: Vec<String>,
     /// The server binary to upload to a machine like this one. By default,
@@ -111,7 +123,17 @@ fn ssh_command(target: &SshTarget, options: &SshOptions, remote_command: &str) -
         command.arg("-p").arg(port.to_string());
     }
     command.args(&options.extra_args);
-    command.args(["-o", "BatchMode=yes", "-T"]);
+    match &options.askpass {
+        Some(askpass) => {
+            // Ask through the program even when there is a terminal to ask on.
+            command.env("SSH_ASKPASS", &askpass.program).env("SSH_ASKPASS_REQUIRE", "force");
+            command.envs(askpass.env.iter().map(|(name, value)| (name, value)));
+            command.arg("-T");
+        }
+        None => {
+            command.args(["-o", "BatchMode=yes", "-T"]);
+        }
+    }
     // One authenticated connection is shared by the commands below. OpenSSH on
     // Windows has no ControlMaster. The socket goes in /tmp because macOS's
     // temporary directory is too long a path for a Unix socket.

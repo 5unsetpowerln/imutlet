@@ -94,6 +94,8 @@ pub(super) enum Overlay {
     Settings(super::settings_view::SettingsDialog),
     Prompt(Prompt),
     Confirm(ConfirmDelete),
+    /// A question from ssh.
+    Ask(super::ask::AskDialog),
 }
 
 /// A tab whose note is moving: out of autosave meanwhile, with its unsaved text,
@@ -638,6 +640,7 @@ impl Workspace {
                     );
                 modal(body, cx).into_any_element()
             }
+            Overlay::Ask(dialog) => self.render_ask(dialog, cx).into_any_element(),
             Overlay::Confirm(confirm) => {
                 let buttons = div()
                     .flex()
