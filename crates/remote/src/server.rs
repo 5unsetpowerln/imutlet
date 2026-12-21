@@ -1,0 +1,57 @@
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use crate::{Fs, LocalFs, Message, PROTOCOL_VERSION, Request, Response, read_message, write_message};
+
+type Output = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Serves a vault to one client until its input ends. Each request is handled on a
+/// thread of its own, so a large read does not hold up a listing; responses carry
+/// the id of their request.
+pub fn serve(fs: LocalFs, input: impl Read, output: impl Write + Send + 'static) -> io::Result<()> {
+    let fs = Arc::new(fs);
+    let output: Output = Arc::new(Mutex::new(Box::new(BufWriter::new(output))));
+    let mut input = BufReader::new(input);
+    while let Some(message) = read_message(&mut input)? {
+        let Message::Request { id, request } = message else {
+            continue;
+        };
+        let fs = fs.clone();
+        let output = output.clone();
+        thread::spawn(move || {
+            let response = handle(&fs, request, &output);
+            let mut writer = output.lock().unwrap();
+            // A client that went away is noticed by the read loop.
+            let _ = write_message(&mut *writer, &Message::Response { id, response });
+        });
+    }
+    Ok(())
+}
+
+fn handle(fs: &LocalFs, request: Request, output: &Output) -> Response {
+    let result = match request {
+        Request::Hello { .. } => Ok(Response::Hello {
+            protocol: PROTOCOL_VERSION,
+            location: fs.location(),
+        }),
+        Request::List { path } => fs.list(&path).map(Response::Entries),
+        Request::Stat { path } => fs.stat(&path).map(Response::Stat),
+        Request::Read { path } => fs.read(&path).map(Response::File),
+        Request::Write { path, bytes, expected } => fs
+            .write(&path, &bytes, expected)
+            .map(|modified| Response::Written { modified }),
+        Request::CreateDir { path } => fs.create_dir(&path).map(|()| Response::Done),
+        Request::Rename { from, to } => fs.rename(&from, &to).map(|()| Response::Done),
+        Request::Remove { path } => fs.remove(&path).map(|()| Response::Done),
+        Request::Watch => {
+            let output = output.clone();
+            fs.watch(Box::new(move |paths| {
+                let mut writer = output.lock().unwrap();
+                let _ = write_message(&mut *writer, &Message::Changed { paths });
+            }))
+            .map(|()| Response::Done)
+        }
+    };
+    result.unwrap_or_else(Response::Error)
+}
