@@ -30,6 +30,7 @@ pub const QUOTE_BAR: u32 = 0x585b70;
 pub const QUOTE_TEXT: u32 = 0xbac2de;
 pub const SELECTION: u32 = 0x89b4fa44;
 pub const CURSOR: u32 = 0xf5e0dc;
+pub const ERROR: u32 = 0xf38ba8;
 
 pub fn token_color(token: Token) -> u32 {
     match token {

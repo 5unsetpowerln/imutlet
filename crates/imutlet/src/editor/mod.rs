@@ -211,13 +211,24 @@ impl Editor {
         self.document.version()
     }
 
-    /// Replaces the whole text, as when the file changed elsewhere. The cursor keeps
-    /// its offset where it can; the undo history starts over.
-    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    /// Replaces the whole text and starts the undo history over: for another note
+    /// (`keep_position` false: the cursor and the scroll go to the top), or for the
+    /// same note changed elsewhere (they stay where they can).
+    pub fn reset(&mut self, text: &str, keep_position: bool, cx: &mut Context<Self>) {
         let selection = self.document.selection();
         self.document = Document::new(text);
-        self.document.set_selection(selection);
+        if keep_position {
+            let buffer = self.document.buffer();
+            let clip = |offset: usize| buffer.clip(offset.min(buffer.len()));
+            let selection = Selection::new(clip(selection.anchor), clip(selection.head));
+            self.document.set_selection(selection);
+        } else {
+            self.scroll_y = px(0.);
+        }
+        // A new document counts versions from the start again.
+        self.analysis_version = None;
         self.marked = None;
+        self.goal_x = None;
         cx.notify();
     }
 

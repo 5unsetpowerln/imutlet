@@ -2471,10 +2471,12 @@ name = "imutlet"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "gpui",
  "gpui_platform",
  "imutlet_highlight",
  "imutlet_markdown",
+ "imutlet_remote",
  "imutlet_text",
 ]
 
