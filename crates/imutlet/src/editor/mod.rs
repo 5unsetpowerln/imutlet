@@ -3,6 +3,7 @@
 
 mod element;
 mod suggest;
+mod table;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -189,6 +190,8 @@ pub struct Editor {
     autoscroll: bool,
     selecting: bool,
     heights: HashMap<u64, Pixels>,
+    /// Column widths of the tables drawn as grids, by table.
+    table_columns: HashMap<usize, table::TableColumns>,
     last_layout: Option<Rc<Layout>>,
     images: HashMap<String, ImageState>,
     /// Images found by the analysis and not yet asked for.
@@ -222,6 +225,7 @@ impl Editor {
             autoscroll: false,
             selecting: false,
             heights: HashMap::new(),
+            table_columns: HashMap::new(),
             last_layout: None,
             images: HashMap::new(),
             wanted_images: Vec::new(),

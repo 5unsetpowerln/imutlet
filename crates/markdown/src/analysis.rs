@@ -598,8 +598,8 @@ impl Analyzer<'_> {
             self.marker(start..title_start);
             self.span(title_start..line.end, Style::BOLD);
         } else {
+            // Not a marker: the kind's name stands in its place in the title's colour.
             let relative = start - line.start..line.end - line.start;
-            self.lines[first].spans.push((relative.clone(), Style::MARKER));
             self.lines[first].replacements.push((relative, kind.label()));
         }
         let last = self.last_row(range);

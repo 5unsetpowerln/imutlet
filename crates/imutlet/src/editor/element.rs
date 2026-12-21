@@ -17,8 +17,9 @@ use gpui::{
     UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size,
 };
 use imutlet_highlight::Token;
-use imutlet_markdown::{DisplayLine, LineInfo, LineKind, Style, TASK_OPEN, display_line};
+use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, LineInfo, LineKind, Style, TASK_OPEN, display_line};
 
+use super::table::{TableRow, callout_color};
 use super::{Editor, EditorEvent, ImageState};
 use crate::theme::{self, color, color_alpha, mono_font, text_font, token_color};
 
@@ -38,7 +39,7 @@ const NOTE_SIZE: f32 = 13.;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RowStyle {
-    font_size: Pixels,
+    pub font_size: Pixels,
     pub line_height: Pixels,
     mono: bool,
     bold: bool,
@@ -91,9 +92,17 @@ fn row_style(info: &LineInfo, active: bool) -> RowStyle {
         LineKind::FenceOpen => RowStyle { font_size: px(11.), line_height: px(22.), ..code },
         LineKind::FenceClose => RowStyle { font_size: px(6.), line_height: px(8.), ..code },
         LineKind::Frontmatter => RowStyle { color: theme::MUTED, ..code },
-        LineKind::Table | LineKind::TableDelimiter => {
+        LineKind::Table | LineKind::TableDelimiter if active => {
             RowStyle { mono: true, font_size: px(CODE_SIZE), line_height: px(CODE_SIZE * 1.6), ..base }
         }
+        LineKind::Table => RowStyle { font_size: px(15.), line_height: px(15. * 1.5), pad_top: px(5.), pad_bottom: px(5.), ..base },
+        LineKind::TableDelimiter => RowStyle { font_size: px(15.), line_height: px(0.), ..base },
+        _ if info.callout.is_some_and(|callout| callout.title) => RowStyle {
+            color: callout_color(info.callout.map_or(CalloutKind::Note, |callout| callout.kind)),
+            bold: true,
+            pad_top: px(6.),
+            ..base
+        },
         LineKind::SetextUnderline if !active => RowStyle { font_size: px(4.), line_height: px(6.), ..base },
         _ => base,
     }
@@ -126,6 +135,9 @@ pub(super) struct LineLayout {
     pub wrapped: WrappedLine,
     kind: LineKind,
     quote_depth: u8,
+    callout: Option<CalloutLine>,
+    /// How the row is drawn when it belongs to a table shown as a grid.
+    table: Option<TableRow>,
     /// The language shown on an inactive opening fence.
     label: Option<ShapedLine>,
     /// The images the line embeds, under its text.
@@ -246,7 +258,12 @@ impl Editor {
             if y > bounds.bottom() {
                 break;
             }
-            let line = self.layout_row(row, active_rows.contains(&row), text_left, text_width, y, window);
+            let active = active_rows.contains(&row);
+            if !active && let Some(table) = self.analysis.lines[row].table {
+                let style = row_style(&self.analysis.lines[row], false);
+                self.measure_table(table, &style, window);
+            }
+            let line = self.layout_row(row, active, text_left, text_width, y, window);
             y = line.bottom;
             self.heights.insert(keys[row], line.bottom - line.top);
             lines.push(line);
@@ -338,11 +355,20 @@ impl Editor {
             wrapped,
             kind: info.kind.clone(),
             quote_depth: info.quote_depth,
+            callout: info.callout,
+            table: None,
             label,
             images: Vec::new(),
             notes: Vec::new(),
         };
         line.bottom = text_origin.y + line.text_height() + style.pad_bottom;
+        if !active && info.table.is_some() {
+            line.table = self.table_row(row, &style, window);
+            if line.table.is_some() {
+                line.bottom = text_origin.y + style.line_height + style.pad_bottom;
+                return line;
+            }
+        }
         let column = f32::from(text_width - style.indent);
         let states: Vec<&ImageState> = info
             .images
@@ -388,7 +414,7 @@ impl Editor {
 
     /// The text runs of a row: the styles of its display line, split further by code
     /// tokens and by the text an input method is composing.
-    fn runs(&self, row: usize, display: &DisplayLine, style: &RowStyle, active: bool) -> Vec<TextRun> {
+    pub(super) fn runs(&self, row: usize, display: &DisplayLine, style: &RowStyle, active: bool) -> Vec<TextRun> {
         let info = &self.analysis.lines[row];
         let buffer = self.document.buffer();
         let row_start = buffer.line_start(row);
@@ -463,7 +489,8 @@ impl Editor {
                     font = font.italic();
                 }
                 let mut hex = style.color;
-                if span.contains(Style::QUOTE) {
+                // A callout's title keeps its colour over the quote's.
+                if span.contains(Style::QUOTE) && style.color == theme::TEXT {
                     hex = theme::QUOTE_TEXT;
                 }
                 if span.contains(Style::CODE) && !style.code_background {
@@ -475,7 +502,9 @@ impl Editor {
                 if span.contains(Style::TAG) {
                     hex = theme::TAG;
                 }
-                if span.contains(Style::LIST_MARKER) {
+                // Glyphs standing for syntax: bullets in the accent, a callout's
+                // default title in the callout's colour.
+                if span.contains(Style::LIST_MARKER) && style.color == theme::TEXT {
                     hex = theme::ACCENT;
                 }
                 if done && !span.contains(Style::LIST_MARKER) {
@@ -693,9 +722,22 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
             let block = Bounds::from_corners(point(quote_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
             window.paint_quad(fill(block, color(theme::CODE_BACKGROUND)));
         }
+        if let Some(callout) = line.callout {
+            let hex = callout_color(callout.kind);
+            let block = Bounds::from_corners(point(layout.text_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
+            window.paint_quad(fill(block, color_alpha((hex << 8) | 0x1c)));
+        }
         for depth in 0..line.quote_depth {
             let x = layout.text_left + px(depth as f32 * QUOTE_INDENT + 2.);
-            window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(3.), line.bottom)), color(theme::QUOTE_BAR)));
+            let bar = match line.callout {
+                Some(callout) if depth == 0 => color(callout_color(callout.kind)),
+                _ => color(theme::QUOTE_BAR),
+            };
+            window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(3.), line.bottom)), bar));
+        }
+        if let Some(table) = &line.table {
+            paint_table_row(line, table, window);
+            continue;
         }
         if line.kind == LineKind::Rule && !line.active {
             let y = (line.top + line.bottom) / 2.;
@@ -711,6 +753,12 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
         window.paint_quad(fill(*rect, color_alpha(theme::SELECTION)));
     }
     for line in &layout.lines {
+        if let Some(table) = &line.table {
+            for (x, cell) in &table.cells {
+                let _ = cell.paint(point(line.text_origin.x + *x, line.text_origin.y), line.line_height(), TextAlign::Left, None, window, cx);
+            }
+            continue;
+        }
         let _ = line.wrapped.paint(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
         for (origin, note) in &line.notes {
             let _ = note.paint(*origin, px(NOTE_SIZE * LINE_SPACING), TextAlign::Left, None, window, cx);
@@ -728,5 +776,23 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
     }
     if focused && let Some(cursor) = layout.cursor {
         window.paint_quad(fill(cursor, color(theme::CURSOR)));
+    }
+}
+
+/// The borders and header band of a table row drawn as a grid.
+fn paint_table_row(line: &LineLayout, table: &TableRow, window: &mut Window) {
+    if table.delimiter || table.edges.len() < 2 {
+        return;
+    }
+    let left = line.text_origin.x + table.edges[0];
+    let right = line.text_origin.x + table.edges[table.edges.len() - 1];
+    if table.header {
+        window.paint_quad(fill(Bounds::from_corners(point(left, line.top), point(right, line.bottom)), color(theme::SURFACE)));
+        window.paint_quad(fill(Bounds::from_corners(point(left, line.top), point(right, line.top + px(1.))), color(theme::BORDER)));
+    }
+    window.paint_quad(fill(Bounds::from_corners(point(left, line.bottom - px(1.)), point(right, line.bottom)), color(theme::BORDER)));
+    for edge in &table.edges {
+        let x = line.text_origin.x + *edge;
+        window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(1.), line.bottom)), color(theme::BORDER)));
     }
 }
