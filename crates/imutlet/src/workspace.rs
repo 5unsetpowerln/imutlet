@@ -77,7 +77,8 @@ actions!(
         OpenSettings,
         OpenVault,
         OpenGraph,
-        ShowLocalGraph
+        ShowLocalGraph,
+        MoveNote
     ]
 );
 
@@ -856,6 +857,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenVault, window, cx| this.open_vaults(window, cx)))
             .on_action(cx.listener(|this, _: &OpenGraph, _, cx| this.open_graph(cx)))
             .on_action(cx.listener(|this, _: &ShowLocalGraph, _, cx| this.show_panel(Panel::Graph, cx)))
+            .on_action(cx.listener(|this, _: &MoveNote, window, cx| this.open_folders(window, cx)))
             .on_action(cx.listener(|this, _: &ShowBookmarks, _, cx| {
                 this.sidebar_mode = SidebarMode::Bookmarks;
                 cx.notify();

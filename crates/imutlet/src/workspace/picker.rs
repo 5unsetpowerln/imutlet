@@ -12,7 +12,7 @@ use super::files::{FileAction, Overlay, file_name};
 use super::tabs::OpenIn;
 use super::{
     BookmarkNote, CloseTab, DeleteNote, OpenGraph, OpenSettings, OpenVault, ShowLocalGraph, ShowBookmarks, ToggleReadingView, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
-    Save, SplitRight, Workspace, join,
+    MoveNote, Save, SplitRight, Workspace, join, parent,
 };
 use crate::editor::{InsertLink, MoveLineDown, MoveLineUp, Redo, ToggleBold, ToggleCheckbox, ToggleCode, ToggleComment, ToggleHighlight, ToggleItalic, ToggleStrikethrough, Undo};
 use crate::theme::{self, color, color_alpha};
@@ -36,6 +36,8 @@ pub(super) enum PickerTarget {
     Templates(Vec<String>),
     /// Vaults to open in a new window.
     Vaults(Vec<crate::settings::RecentVault>),
+    /// Folders to move a file into, with the file's path.
+    Folders { path: String, folders: Vec<String> },
 }
 
 pub(super) struct Picker {
@@ -90,6 +92,7 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Toggle comment", Box::new(ToggleComment)),
         ("Toggle checkbox status", Box::new(ToggleCheckbox)),
         ("Insert Markdown link", Box::new(InsertLink)),
+        ("Move file to another folder", Box::new(MoveNote)),
         ("Move line up", Box::new(MoveLineUp)),
         ("Move line down", Box::new(MoveLineDown)),
         ("Undo", Box::new(Undo)),
@@ -144,6 +147,35 @@ impl Workspace {
             })
             .collect();
         self.open_picker("Open a vault: pick one, or type a folder or ssh:// URL...", items, PickerTarget::Vaults(vaults), window, cx);
+    }
+
+    /// Asks for a folder to move the active note into.
+    pub(super) fn open_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_note().map(|note| note.path.clone()) else {
+            self.status = Some("Open a note to move it.".into());
+            cx.notify();
+            return;
+        };
+        let mut folders: Vec<String> = vec![String::new()];
+        for file in self.index.values().flatten() {
+            let mut folder = parent(file);
+            while !folder.is_empty() && !folders.iter().any(|known| known == folder) {
+                folders.push(folder.to_string());
+                folder = parent(folder);
+            }
+        }
+        folders.retain(|folder| folder != parent(&path) && !folder.starts_with('.'));
+        folders.sort();
+        let items = folders
+            .iter()
+            .map(|folder| PickerItem {
+                label: if folder.is_empty() { "/".to_string() } else { folder.clone() },
+                detail: String::new(),
+                hint: String::new(),
+            })
+            .collect();
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        self.open_picker(&format!("Move {name} to a folder..."), items, PickerTarget::Folders { path, folders }, window, cx);
     }
 
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -246,6 +278,12 @@ impl Workspace {
                     Err(error) => self.status = Some(error),
                 }
             }
+            PickerTarget::Folders { path, folders } => {
+                if let Some(index) = selected {
+                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                    self.drop_into(&super::files::DraggedEntry { path, name }, &folders[index], cx);
+                }
+            }
         }
     }
 
@@ -321,6 +359,7 @@ impl Workspace {
             }
             (PickerTarget::Commands(_), _) => "Enter to run, Esc to close".to_string(),
             (PickerTarget::Templates(_), _) => "Enter to insert at the cursor, Esc to close".to_string(),
+            (PickerTarget::Folders { .. }, _) => "Enter to move the note there, Esc to close".to_string(),
             (PickerTarget::Vaults(_), _) => {
                 "Enter to open in a new window; type a folder or ssh://host/folder and Shift+Enter to open it".to_string()
             }
