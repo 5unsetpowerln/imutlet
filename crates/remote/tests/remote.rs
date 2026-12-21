@@ -131,3 +131,24 @@ fn a_server_that_cannot_start_explains_why() {
     };
     assert!(reason.contains("does not exist") || reason.contains("No such file"), "{reason}");
 }
+
+#[test]
+fn reading_a_watched_vault_is_not_a_change() {
+    let dir = TempDir::new("watch-reads");
+    std::fs::create_dir(dir.0.join("notes")).unwrap();
+    std::fs::write(dir.0.join("notes/a.md"), "a").unwrap();
+    let fs = LocalFs::new(&dir.0).unwrap();
+    let (tx, rx) = mpsc::channel();
+    fs.watch(Box::new(move |paths| tx.send(paths).unwrap())).unwrap();
+
+    // Opening, reading and listing are reported by inotify as access events.
+    fs.list("").unwrap();
+    fs.list("notes").unwrap();
+    fs.read("notes/a.md").unwrap();
+    fs.stat("notes/a.md").unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+    std::fs::write(dir.0.join("notes/a.md"), "changed").unwrap();
+    let paths = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(paths, ["notes/a.md"]);
+}

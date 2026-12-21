@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use notify::{RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +245,11 @@ impl Fs for LocalFs {
             let Ok(event) = event else {
                 return;
             };
+            // inotify also reports opening, reading and listing, including the reads
+            // a client makes in answer to a notice, which would then never stop.
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
             let paths: Vec<String> = event
                 .paths
                 .iter()
