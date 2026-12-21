@@ -29,6 +29,7 @@ mod links;
 mod panels;
 mod picker;
 mod search;
+mod suggest;
 mod tabs;
 
 use cache::NoteCache;

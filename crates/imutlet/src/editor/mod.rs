@@ -2,6 +2,7 @@
 //! the selection show their source and every other line is rendered.
 
 mod element;
+mod suggest;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -11,7 +12,7 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, Image, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    Focusable, Image, KeyBinding, KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollEvent, UTF16Selection, Window, actions, div, prelude::*, px,
 };
 use imutlet_highlight::{Highlighter, Token};
@@ -19,6 +20,8 @@ use imutlet_markdown::{Analysis, ListContinuation, analyze, continue_line};
 use imutlet_text::{Document, EditKind, Selection, next_grapheme, next_word_end, prev_grapheme, prev_word_start};
 
 use element::{EditorElement, Layout};
+pub use suggest::{Suggestion, Suggestions};
+use suggest::{SuggestCancel, SuggestConfirm, SuggestNext, SuggestPrevious};
 
 actions!(
     editor,
@@ -141,6 +144,8 @@ pub fn bind_keys(cx: &mut App) {
         ]);
     }
     cx.bind_keys(bindings);
+    // After the editor's own, so that they win while suggestions show.
+    suggest::bind_keys(cx);
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +195,7 @@ pub struct Editor {
     wanted_images: Vec<(String, bool)>,
     /// Ranges painted behind the text, as the find bar's matches.
     marks: Vec<Range<usize>>,
+    suggestions: Option<Suggestions>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -220,6 +226,7 @@ impl Editor {
             images: HashMap::new(),
             wanted_images: Vec::new(),
             marks: Vec::new(),
+            suggestions: None,
         }
     }
 
@@ -588,8 +595,21 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.suggestions.is_some() && !self.suggestions_live() {
+            self.suggestions = None;
+        }
+        let mut key_context = KeyContext::default();
+        key_context.add(KEY_CONTEXT);
+        if self.suggestions.is_some() {
+            key_context.add(suggest::SUGGESTING);
+        }
+        let suggestions = self.render_suggestions(cx);
         div()
-            .key_context(KEY_CONTEXT)
+            .key_context(key_context)
+            .on_action(cx.listener(|this, _: &SuggestNext, _, cx| this.suggest_step(1, cx)))
+            .on_action(cx.listener(|this, _: &SuggestPrevious, _, cx| this.suggest_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &SuggestConfirm, window, cx| this.suggest_confirm(None, window, cx)))
+            .on_action(cx.listener(|this, _: &SuggestCancel, _, cx| this.suggest_cancel(cx)))
             .track_focus(&self.focus_handle)
             .size_full()
             .cursor(CursorStyle::IBeam)
@@ -687,6 +707,7 @@ impl Render for Editor {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorElement { editor: cx.entity() })
+            .children(suggestions)
     }
 }
 

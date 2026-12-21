@@ -336,6 +336,7 @@ impl Workspace {
                 if self.tab(id).is_some_and(|tab| tab.find.is_some()) {
                     self.update_find(id, false, cx);
                 }
+                self.update_suggestions(id, cx);
                 cx.notify();
             }
             EditorEvent::OpenLink { target, wiki } => self.open_link(id, target, *wiki, cx),
