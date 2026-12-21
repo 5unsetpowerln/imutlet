@@ -24,7 +24,7 @@ use crate::ui::text_input::{Cancel, Confirm};
 mod files;
 mod links;
 
-use files::{FileAction, Overlay};
+use files::{DragPreview, DraggedEntry, FileAction, Overlay};
 
 actions!(workspace, [Save, NewNote, RenameNote]);
 
@@ -643,6 +643,7 @@ impl Workspace {
             let muted = !row.is_dir && !row.name.ends_with(".md");
             let name = if row.is_dir { row.name.clone() } else { row.name.trim_end_matches(".md").to_string() };
             let path = row.path.clone();
+            let drop_dir = row.path.clone();
             let is_dir = row.is_dir;
             div()
                 .id(SharedString::from(row.path.clone()))
@@ -656,6 +657,16 @@ impl Workspace {
                 .when(selected, |style| style.bg(color(theme::BORDER)))
                 .child(format!("{icon}{name}"))
                 .on_mouse_down(MouseButton::Right, self.menu_listener(Some((row.path.clone(), is_dir)), cx))
+                .on_drag(DraggedEntry { path: row.path.clone(), name: name.clone() }, |entry, _, _, cx| {
+                    cx.new(|_| DragPreview::new(entry.name.clone()))
+                })
+                .drag_over::<DraggedEntry>(|style, _, _, _| style.bg(color(theme::BORDER)))
+                .on_drop(cx.listener(move |this, entry: &DraggedEntry, _, cx| {
+                    // Onto a file: into the folder it is in.
+                    let dir = if is_dir { drop_dir.clone() } else { parent(&drop_dir).to_string() };
+                    cx.stop_propagation();
+                    this.drop_into(entry, &dir, cx)
+                }))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.activate(&path, is_dir, window, cx)))
         });
         let rows: Vec<_> = rows.collect();
@@ -699,6 +710,7 @@ impl Workspace {
                     .overflow_y_scroll()
                     .pb(px(40.))
                     .on_mouse_down(MouseButton::Right, self.menu_listener(None, cx))
+                    .on_drop(cx.listener(|this, entry: &DraggedEntry, _, cx| this.drop_into(entry, "", cx)))
                     .children(rows),
             )
     }

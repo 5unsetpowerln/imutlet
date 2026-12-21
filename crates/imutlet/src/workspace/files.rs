@@ -40,6 +40,39 @@ pub(super) struct ConfirmDelete {
     focus_handle: FocusHandle,
 }
 
+/// A sidebar row being dragged to another folder.
+#[derive(Clone)]
+pub(super) struct DraggedEntry {
+    pub path: String,
+    pub name: String,
+}
+
+/// What follows the pointer while a row is dragged.
+pub(super) struct DragPreview {
+    name: String,
+}
+
+impl DragPreview {
+    pub(super) fn new(name: String) -> Self {
+        Self { name }
+    }
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .bg(color(theme::SURFACE))
+            .border_1()
+            .border_color(color(theme::LINK))
+            .text_size(px(13.))
+            .text_color(color(theme::TEXT))
+            .child(self.name.clone())
+    }
+}
+
 pub(super) enum Overlay {
     Menu(Menu),
     Prompt(Prompt),
@@ -318,6 +351,20 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+    }
+
+    /// Moves a dragged file or folder into a folder ("" for the vault's root).
+    pub(super) fn drop_into(&mut self, entry: &DraggedEntry, dir: &str, cx: &mut Context<Self>) {
+        if inside(dir, &entry.path) && !dir.is_empty() {
+            self.status = Some(format!("{} cannot go inside itself.", entry.path));
+            cx.notify();
+            return;
+        }
+        if parent(&entry.path) == dir {
+            return;
+        }
+        let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+        self.move_path(entry.path.clone(), join(dir, name), cx);
     }
 
     fn delete(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
