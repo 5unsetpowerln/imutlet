@@ -327,6 +327,19 @@ impl Editor {
         self.edit(range, text, EditKind::Other, window, cx);
     }
 
+    /// Inserts text where `position` (in the window) falls in the text, as one undo
+    /// step, and puts the cursor after it.
+    pub fn insert_at_point(&mut self, position: Point<Pixels>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
+        if let Some(hit) = self.hit(position) {
+            self.document.set_selection(Selection::new(hit.offset, hit.offset));
+        }
+        self.insert(text, window, cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
     /// Applies edits made to the note from outside, such as links written again after
     /// a file moved, as one undo step. Ranges are in the text before any of them.
     pub fn apply_edits(&mut self, edits: Vec<(Range<usize>, String)>, cx: &mut Context<Self>) {
