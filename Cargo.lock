@@ -2476,6 +2476,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "imutlet_text"
+version = "0.1.0"
+dependencies = [
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
