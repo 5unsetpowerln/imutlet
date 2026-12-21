@@ -130,7 +130,8 @@ fn main() {
         return;
     }
     let Args { location, initial, .. } = args;
-    settings::AppSettings::load().apply();
+    // A missing theme leaves the default one shown; the settings page tells of it.
+    settings::AppSettings::load().apply().ok();
     gpui_platform::application().run(move |cx: &mut App| {
         bind_all_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());

@@ -414,7 +414,7 @@ impl Workspace {
                     Side::Bottom => zone.bottom_0().left(relative(0.25)).right(relative(0.25)).h(relative(0.25)),
                     Side::Middle => zone.top(relative(0.25)).bottom(relative(0.25)).left(relative(0.25)).right(relative(0.25)),
                 };
-                zone.drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::color_alpha((theme::ACCENT << 8) | 0x30)))
+                zone.drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::faded(theme::ACCENT, 0x30)))
                     .on_drop(cx.listener(move |this, tab: &DraggedTab, _, cx| this.split_with_tab(tab.id, pane, side, cx)))
             })
             .collect()

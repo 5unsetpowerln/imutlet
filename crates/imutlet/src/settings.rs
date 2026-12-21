@@ -10,7 +10,8 @@ use crate::theme;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    pub light: bool,
+    /// The name of the theme shown.
+    pub theme: String,
     /// The size of a note's body text, in pixels.
     pub font_size: f32,
     /// Vaults opened lately, the latest first.
@@ -34,14 +35,14 @@ const RECENT_VAULTS: usize = 20;
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { light: false, font_size: DEFAULT_FONT_SIZE, recent_vaults: Vec::new(), hotkeys: Default::default() }
+        AppSettings { theme: theme::DEFAULT_THEME.to_string(), font_size: DEFAULT_FONT_SIZE, recent_vaults: Vec::new(), hotkeys: Default::default() }
     }
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 16.;
 
 /// Where the settings of the app go on this OS.
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let dir = if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA").map(PathBuf::from)
@@ -81,9 +82,11 @@ impl AppSettings {
         self.recent_vaults.truncate(RECENT_VAULTS);
     }
 
-    /// Makes the theme follow these settings.
-    pub fn apply(&self) {
-        theme::set_light(self.light);
+    /// Makes the theme follow these settings. A theme that cannot be found leaves
+    /// the default one shown, and is told of.
+    pub fn apply(&self) -> Result<(), String> {
         theme::set_text_scale(self.font_size / DEFAULT_FONT_SIZE);
+        theme::select(&self.theme)
     }
+
 }

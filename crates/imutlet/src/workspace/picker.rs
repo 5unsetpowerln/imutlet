@@ -15,7 +15,7 @@ use super::{
     ExtractSelection, MoveNote, OpenRemote, RevealActiveFile, Save, SplitDown, SplitRight, Workspace, join, parent,
 };
 use crate::editor::{FoldAll, InsertLink, MoveLineDown, MoveLineUp, Redo, ToggleBold, ToggleCheckbox, ToggleCode, ToggleComment, ToggleHighlight, ToggleItalic, ToggleFold, ToggleStrikethrough, Undo, UnfoldAll};
-use crate::theme::{self, color, color_alpha};
+use crate::theme::{self, color};
 use crate::ui::fuzzy::fuzzy_match;
 use crate::ui::{TextInput, TextInputEvent};
 
@@ -405,7 +405,7 @@ impl Workspace {
                 .flex_col()
                 .items_center()
                 .pt(px(80.))
-                .bg(color_alpha(0x00000088))
+                .bg(color(theme::OVERLAY))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {

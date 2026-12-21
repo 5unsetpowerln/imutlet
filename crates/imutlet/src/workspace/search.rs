@@ -10,7 +10,7 @@ use gpui::{ClickEvent, Context, Focusable, HighlightStyle, StyledText, Window, d
 
 use super::tabs::OpenIn;
 use super::{SidebarMode, Workspace};
-use crate::theme::{self, color, color_alpha};
+use crate::theme::{self, color};
 
 /// How long typing in the search box must pause before it searches.
 const SEARCH_DELAY: Duration = Duration::from_millis(120);
@@ -359,7 +359,7 @@ impl Workspace {
             );
             for (line_index, line) in found.lines.iter().enumerate() {
                 let highlight = HighlightStyle {
-                    background_color: Some(color_alpha(theme::HIGHLIGHT_BACKGROUND)),
+                    background_color: Some(color(theme::HIGHLIGHT_BACKGROUND)),
                     color: Some(color(theme::TEXT)),
                     ..Default::default()
                 };

@@ -82,15 +82,15 @@ fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
 }
 
 /// The colour a callout of a kind is drawn in.
-pub(super) fn callout_color(kind: CalloutKind) -> u32 {
+pub(super) fn callout_color(kind: CalloutKind) -> theme::Slot {
     match kind {
-        CalloutKind::Note | CalloutKind::Info | CalloutKind::Todo => theme::LINK,
-        CalloutKind::Abstract | CalloutKind::Tip => 0x94e2d5,
-        CalloutKind::Success => 0xa6e3a1,
-        CalloutKind::Question | CalloutKind::Warning => 0xfab387,
-        CalloutKind::Failure | CalloutKind::Danger | CalloutKind::Bug => 0xf38ba8,
-        CalloutKind::Example => theme::TAG,
-        CalloutKind::Quote => 0x9399b2,
+        CalloutKind::Note | CalloutKind::Info | CalloutKind::Todo => theme::CALLOUT_NOTE,
+        CalloutKind::Abstract | CalloutKind::Tip => theme::CALLOUT_TIP,
+        CalloutKind::Success => theme::CALLOUT_SUCCESS,
+        CalloutKind::Question | CalloutKind::Warning => theme::CALLOUT_WARNING,
+        CalloutKind::Failure | CalloutKind::Danger | CalloutKind::Bug => theme::CALLOUT_DANGER,
+        CalloutKind::Example => theme::CALLOUT_EXAMPLE,
+        CalloutKind::Quote => theme::CALLOUT_QUOTE,
     }
 }
 

@@ -16,7 +16,7 @@ use crate::editor::{
     MoveRight, MoveUp, MoveWordLeft, MoveWordRight, Paste, Redo, SelectAll, SelectLeft, SelectLineEnd, SelectLineStart,
     SelectRight, SelectWordLeft, SelectWordRight, Undo, primary,
 };
-use crate::theme::{self, color, color_alpha, text_font};
+use crate::theme::{self, color, text_font};
 
 actions!(text_input, [Confirm, ConfirmSecondary, ConfirmShift, Cancel]);
 
@@ -579,7 +579,7 @@ impl Element for TextInputElement {
         let focused = focus_handle.is_focused(window);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(selection) = prepainted.selection {
-                window.paint_quad(fill(selection, color_alpha(theme::SELECTION)));
+                window.paint_quad(fill(selection, color(theme::SELECTION)));
             }
             let _ = prepainted.line.paint(prepainted.origin, px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
             if focused {

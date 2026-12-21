@@ -8,7 +8,7 @@ use gpui::{
 use imutlet_remote::{Error, Fs};
 
 use super::{TRASH, Workspace, join, parent};
-use crate::theme::{self, color, color_alpha};
+use crate::theme::{self, color};
 use crate::ui::text_input::{Cancel, Confirm};
 use crate::ui::{TextInput, TextInputEvent};
 
@@ -731,7 +731,7 @@ fn shown_dir(dir: &str) -> &str {
     if dir.is_empty() { "the vault" } else { dir }
 }
 
-fn button(id: &'static str, label: &'static str, background: u32) -> gpui::Stateful<gpui::Div> {
+fn button(id: &'static str, label: &'static str, background: theme::Slot) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px(px(14.))
@@ -756,10 +756,15 @@ pub(super) fn modal(body: impl IntoElement, _cx: &mut Context<Workspace>) -> imp
             .flex_col()
             .items_center()
             .pt(px(120.))
-            .bg(color_alpha(0x00000088))
+            .pb(px(24.))
+            .bg(color(theme::OVERLAY))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
+                // A dialog taller than the window scrolls.
                 div()
+                    .id("modal-box")
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
                     .w(px(440.))
                     .p(px(16.))
                     .bg(color(theme::BACKGROUND))

@@ -13,7 +13,7 @@ use super::links::with_extension;
 use super::search::{LineMatch, line_match, search};
 use super::tabs::OpenIn;
 use super::{SidebarMode, Workspace, parent};
-use crate::theme::{self, color, color_alpha};
+use crate::theme::{self, color};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Panel {
@@ -117,7 +117,7 @@ impl Workspace {
             .enumerate()
             .map(|(index, line)| {
                 let highlight = HighlightStyle {
-                    background_color: Some(color_alpha(theme::HIGHLIGHT_BACKGROUND)),
+                    background_color: Some(color(theme::HIGHLIGHT_BACKGROUND)),
                     color: Some(color(theme::TEXT)),
                     ..Default::default()
                 };

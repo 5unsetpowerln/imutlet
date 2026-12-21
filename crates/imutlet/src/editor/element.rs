@@ -18,7 +18,7 @@ use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, Drawing, DrawingKi
 use super::embed::{EmbedLayout, layout_embed};
 use super::table::{TableRow, callout_color};
 use super::{Editor, EditorEvent, ImageState};
-use crate::theme::{self, color, color_alpha, mono_font, text_font, token_color};
+use crate::theme::{self, color, mono_font, text_font, token_color};
 
 const PADDING_X: f32 = 40.;
 const PADDING_Y: f32 = 28.;
@@ -40,7 +40,7 @@ pub(super) struct RowStyle {
     pub line_height: Pixels,
     mono: bool,
     bold: bool,
-    color: u32,
+    color: theme::Slot,
     pad_top: Pixels,
     pad_bottom: Pixels,
     code_background: bool,
@@ -265,7 +265,7 @@ impl Editor {
 
     fn inline_key(&self, tex: &str, size: f32) -> u64 {
         let mut hasher = DefaultHasher::new();
-        ("inline", tex, size.to_bits(), theme::is_light(), theme::text_scale().to_bits()).hash(&mut hasher);
+        ("inline", tex, size.to_bits(), theme::generation(), theme::text_scale().to_bits()).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -283,7 +283,7 @@ impl Editor {
 
     fn drawing_key(&self, drawing: &Drawing) -> u64 {
         let mut hasher = DefaultHasher::new();
-        (drawing.kind, &drawing.source, theme::is_light(), theme::text_scale().to_bits()).hash(&mut hasher);
+        (drawing.kind, &drawing.source, theme::generation(), theme::text_scale().to_bits()).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -317,8 +317,7 @@ impl Editor {
         }
         self.drawings.retain(|key, _| keys.iter().any(|(wanted, _)| wanted == key));
         let light = theme::is_light();
-        let text: gpui::Rgba = color(theme::TEXT).into();
-        let colour = format!("#{:02x}{:02x}{:02x}", (text.r * 255.).round() as u8, (text.g * 255.).round() as u8, (text.b * 255.).round() as u8);
+        let colour = theme::hex(theme::TEXT);
         for (key, job) in keys {
             if self.drawings.contains_key(&key) {
                 continue;
@@ -780,7 +779,7 @@ impl Editor {
                 let background_color = if span.contains(Style::CODE) && !style.code_background {
                     Some(color(theme::INLINE_CODE_BACKGROUND))
                 } else if span.contains(Style::HIGHLIGHT) {
-                    Some(color_alpha(theme::HIGHLIGHT_BACKGROUND))
+                    Some(color(theme::HIGHLIGHT_BACKGROUND))
                 } else {
                     None
                 };
@@ -1023,7 +1022,7 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
         if let Some(callout) = line.callout {
             let hex = callout_color(callout.kind);
             let block = Bounds::from_corners(point(layout.text_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
-            window.paint_quad(fill(block, color_alpha((hex << 8) | 0x1c)));
+            window.paint_quad(fill(block, theme::faded(hex, 0x1c)));
         }
         for depth in 0..line.quote_depth {
             let x = layout.text_left + px(depth as f32 * QUOTE_INDENT + 2.);
@@ -1050,10 +1049,10 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
         let _ = line.wrapped.paint_background(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
     }
     for rect in &layout.marks {
-        window.paint_quad(fill(*rect, color_alpha(theme::FIND_MATCH)));
+        window.paint_quad(fill(*rect, color(theme::FIND_MATCH)));
     }
     for rect in &layout.selection {
-        window.paint_quad(fill(*rect, color_alpha(theme::SELECTION)));
+        window.paint_quad(fill(*rect, color(theme::SELECTION)));
     }
     for line in &layout.lines {
         if let Some(table) = &line.table {

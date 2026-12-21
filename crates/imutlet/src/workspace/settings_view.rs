@@ -74,8 +74,8 @@ impl Workspace {
     /// Changes the app's settings, applies them at once and keeps them.
     fn change_app_settings(&mut self, change: impl FnOnce(&mut AppSettings), window: &mut Window, cx: &mut Context<Self>) {
         change(&mut self.app_settings);
-        self.app_settings.apply();
-        if let Err(error) = self.app_settings.save() {
+        let applied = self.app_settings.apply();
+        if let Err(error) = applied.and_then(|()| self.app_settings.save()) {
             self.status = Some(format!("Settings were not saved: {error}"));
         }
         window.refresh();
@@ -98,7 +98,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).child(label))
                 .child(control)
         };
-        let choice = |id: &'static str, label: &'static str, active: bool| {
+        let choice = |id: gpui::ElementId, label: gpui::SharedString, active: bool| {
             div()
                 .id(id)
                 .px(px(10.))
@@ -112,17 +112,30 @@ impl Workspace {
                 .hover(|style| style.bg(color(theme::SURFACE)))
                 .child(label)
         };
-        let light = self.app_settings.light;
+        // Every theme that can be chosen, read again each time the page is drawn so that
+        // a theme file just added or changed is there.
+        let (themes, errors) = theme::themes();
+        let shown = theme::current().name.clone();
+        let folder = theme::themes_dir().map_or_else(|| "no settings folder on this system".to_string(), |dir| dir.display().to_string());
+        // The themes take a block of their own under their label, as there can be many.
         let theme_control = div()
+            .w_full()
             .flex()
-            .flex_row()
-            .gap(px(4.))
-            .child(choice("theme-dark", "Dark", !light).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.change_app_settings(|settings| settings.light = false, window, cx)
+            .flex_col()
+            .gap(px(6.))
+            .py(px(4.))
+            .child(div().text_size(px(13.)).child("Theme"))
+            .child(div().w_full().flex().flex_row().flex_wrap().gap(px(4.)).children(themes.iter().map(|choosable| {
+                let name = choosable.name.clone();
+                choice(gpui::ElementId::Name(format!("theme-{name}").into()), name.clone().into(), name == shown).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        let name = name.clone();
+                        this.change_app_settings(move |settings| settings.theme = name, window, cx)
+                    },
+                ))
             })))
-            .child(choice("theme-light", "Light", light).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.change_app_settings(|settings| settings.light = true, window, cx)
-            })))
+            .child(div().w_full().text_size(px(12.)).text_color(color(theme::MUTED)).child(format!("Theme files: {folder}")))
+            .children(errors.into_iter().map(|error| div().w_full().text_size(px(12.)).text_color(color(theme::ERROR)).child(error)))
             .into_any_element();
         let size = self.app_settings.font_size;
         let size_control = div()
@@ -130,11 +143,11 @@ impl Workspace {
             .flex_row()
             .items_center()
             .gap(px(4.))
-            .child(choice("font-smaller", "\u{2212}", false).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            .child(choice("font-smaller".into(), "\u{2212}".into(), false).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.change_app_settings(|settings| settings.font_size = (settings.font_size - 1.).max(10.), window, cx)
             })))
             .child(div().w(px(36.)).flex().justify_center().text_size(px(13.)).child(format!("{size}")))
-            .child(choice("font-larger", "+", false).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            .child(choice("font-larger".into(), "+".into(), false).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.change_app_settings(|settings| settings.font_size = (settings.font_size + 1.).min(32.), window, cx)
             })))
             .into_any_element();
@@ -144,12 +157,12 @@ impl Workspace {
             .flex_col()
             .child(div().text_size(px(15.)).child("Settings"))
             .child(heading("Appearance (this computer)"))
-            .child(row("Theme", theme_control))
+            .child(theme_control)
             .child(row("Font size", size_control))
             .child(heading("Keys (this computer)"))
             .child(row(
                 "Hotkeys",
-                choice("open-hotkeys", "Edit...", false)
+                choice("open-hotkeys".into(), "Edit...".into(), false)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_hotkeys(window, cx)))
                     .into_any_element(),
             ))
@@ -161,7 +174,7 @@ impl Workspace {
             .child(row("Folder", input(&dialog.template_folder)))
             .child(
                 div().flex().flex_row().justify_end().pt(px(12.)).child(
-                    choice("settings-done", "Done", true)
+                    choice("settings-done".into(), "Done".into(), true)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_settings(window, cx))),
                 ),
             );
