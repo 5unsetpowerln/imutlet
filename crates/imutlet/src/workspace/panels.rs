@@ -300,7 +300,9 @@ impl Workspace {
                 }))
         };
         div()
-            .w(px(270.))
+            .relative()
+            .flex_none()
+            .w(px(self.panel_width))
             .h_full()
             .flex()
             .flex_col()
@@ -323,5 +325,6 @@ impl Workspace {
                     .child(button("panel-graph", "Graph", Panel::Graph, cx)),
             )
             .child(div().id("panel-body").flex_1().overflow_y_scroll().pb(px(20.)).children(rows))
+            .child(super::resize::edge_handle(super::resize::Edge::Right))
     }
 }

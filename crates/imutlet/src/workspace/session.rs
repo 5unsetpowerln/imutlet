@@ -27,6 +27,9 @@ pub(super) struct SavedPane {
 pub(super) struct SavedLayout {
     pub panes: Vec<SavedPane>,
     pub pane: usize,
+    /// The widths of the left and right sidebars, in pixels.
+    pub sidebar_width: Option<u32>,
+    pub panel_width: Option<u32>,
 }
 
 impl Workspace {
@@ -42,6 +45,8 @@ impl Workspace {
                 })
                 .collect(),
             pane: self.pane,
+            sidebar_width: Some(self.sidebar_width.round() as u32),
+            panel_width: Some(self.panel_width.round() as u32),
         }
     }
 
@@ -82,11 +87,15 @@ impl Workspace {
         }));
     }
 
-    /// Reads the layout kept in the vault, to restore it at the next render.
-    pub(super) fn load_layout(&mut self, cx: &mut Context<Self>) {
-        self.run(cx, |fs| fs.read(LAYOUT_PATH), |this, result, cx| {
-            let layout = result.ok().and_then(|file| serde_json::from_slice::<SavedLayout>(&file.bytes).ok());
-            this.restore = Some(layout.unwrap_or_default());
+    /// Reads the layout kept in the vault, to restore it at the next render: all of
+    /// it, or without its tabs and panes when `tabs` is false.
+    pub(super) fn load_layout(&mut self, tabs: bool, cx: &mut Context<Self>) {
+        self.run(cx, |fs| fs.read(LAYOUT_PATH), move |this, result, cx| {
+            let mut layout = result.ok().and_then(|file| serde_json::from_slice::<SavedLayout>(&file.bytes).ok()).unwrap_or_default();
+            if !tabs {
+                layout.panes.clear();
+            }
+            this.restore = Some(layout);
             cx.notify();
         })
         .detach();
@@ -97,6 +106,12 @@ impl Workspace {
         let Some(layout) = self.restore.take() else {
             return;
         };
+        if let Some(width) = layout.sidebar_width {
+            self.sidebar_width = width as f32;
+        }
+        if let Some(width) = layout.panel_width {
+            self.panel_width = width as f32;
+        }
         let wanted: Vec<SavedPane> = layout.panes.into_iter().filter(|pane| !pane.tabs.is_empty()).collect();
         if wanted.is_empty() {
             return;
@@ -134,6 +149,8 @@ mod tests {
         let layout = SavedLayout {
             panes: vec![SavedPane { tabs: vec![Some("a.md".into()), None], active: 1 }, SavedPane { tabs: vec![Some("b.md".into())], active: 0 }],
             pane: 1,
+            sidebar_width: Some(300),
+            panel_width: None,
         };
         let bytes = serde_json::to_vec(&layout).unwrap();
         assert_eq!(serde_json::from_slice::<SavedLayout>(&bytes).unwrap(), layout);

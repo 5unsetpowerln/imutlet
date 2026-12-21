@@ -34,6 +34,7 @@ mod links;
 mod panels;
 mod picker;
 mod preview;
+mod resize;
 mod search;
 mod session;
 mod settings_view;
@@ -366,6 +367,9 @@ pub struct Workspace {
     search_task: Option<Task<()>>,
     /// Whether the right sidebar shows, and which of its panels.
     right_sidebar: bool,
+    /// The widths of the left and right sidebars, which their edges change.
+    sidebar_width: f32,
+    panel_width: f32,
     panel: Panel,
     backlinks: Option<std::rc::Rc<Backlinks>>,
     vault_settings: daily::VaultSettings,
@@ -450,6 +454,8 @@ impl Workspace {
             search_results: Vec::new(),
             search_task: None,
             right_sidebar: true,
+            sidebar_width: resize::SIDEBAR_WIDTH,
+            panel_width: resize::PANEL_WIDTH,
             panel: Panel::Backlinks,
             backlinks: None,
             vault_settings: daily::VaultSettings::default(),
@@ -491,16 +497,14 @@ impl Workspace {
         self.expanded.insert(String::new());
         self.load_vault_settings(cx);
         self.load_dir(String::new(), cx);
-        // A note asked for on the command line replaces the kept layout.
-        let restore = initial.is_none();
+        // A note asked for on the command line replaces the kept tabs and panes.
+        let tabs = initial.is_none();
         self.run(cx, walk, move |this, files, cx| {
             for path in files {
                 this.index_file(path);
             }
             this.fill_cache(cx);
-            if restore {
-                this.load_layout(cx);
-            }
+            this.load_layout(tabs, cx);
             cx.notify();
         })
         .detach();
@@ -754,7 +758,9 @@ impl Workspace {
                 .into_any_element(),
         };
         div()
-            .w(px(260.))
+            .relative()
+            .flex_none()
+            .w(px(self.sidebar_width))
             .h_full()
             .flex()
             .flex_col()
@@ -764,6 +770,7 @@ impl Workspace {
             .child(header)
             .child(modes)
             .child(body)
+            .child(resize::edge_handle(resize::Edge::Left))
     }
 }
 
@@ -819,6 +826,7 @@ impl Render for Workspace {
             .bg(color(theme::BACKGROUND))
             .text_color(color(theme::TEXT))
             .font_family(theme::text_font().family)
+            .on_drag_move(cx.listener(Self::drag_edge))
             .on_action(cx.listener(|this, _: &Save, _, cx| {
                 if let Some(tab) = this.active_tab() {
                     let (id, force) = (tab.id, tab.note.as_ref().is_some_and(|note| note.conflict));
