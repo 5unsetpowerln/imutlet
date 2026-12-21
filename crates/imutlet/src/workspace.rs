@@ -35,6 +35,7 @@ mod links;
 mod panels;
 mod picker;
 mod preview;
+mod remote;
 mod resize;
 mod search;
 mod session;
@@ -83,6 +84,7 @@ actions!(
         ToggleReadingView,
         OpenSettings,
         OpenVault,
+        OpenRemote,
         OpenGraph,
         ShowLocalGraph,
         MoveNote,
@@ -904,6 +906,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleReadingView, _, cx| this.toggle_reading(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &OpenVault, window, cx| this.open_vaults(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenRemote, window, cx| this.open_remote(window, cx)))
             .on_action(cx.listener(|this, _: &OpenGraph, _, cx| this.open_graph(cx)))
             .on_action(cx.listener(|this, _: &ShowLocalGraph, _, cx| this.show_panel(Panel::Graph, cx)))
             .on_action(cx.listener(|this, _: &MoveNote, window, cx| this.open_folders(window, cx)))

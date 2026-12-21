@@ -12,7 +12,7 @@ use super::files::{FileAction, Overlay, file_name};
 use super::tabs::OpenIn;
 use super::{
     BookmarkNote, CloseTab, DeleteNote, OpenGraph, OpenSettings, OpenVault, ShowLocalGraph, ShowBookmarks, ToggleReadingView, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
-    ExtractSelection, MoveNote, RevealActiveFile, Save, SplitDown, SplitRight, Workspace, join, parent,
+    ExtractSelection, MoveNote, OpenRemote, RevealActiveFile, Save, SplitDown, SplitRight, Workspace, join, parent,
 };
 use crate::editor::{FoldAll, InsertLink, MoveLineDown, MoveLineUp, Redo, ToggleBold, ToggleCheckbox, ToggleCode, ToggleComment, ToggleHighlight, ToggleItalic, ToggleFold, ToggleStrikethrough, Undo, UnfoldAll};
 use crate::theme::{self, color, color_alpha};
@@ -38,6 +38,10 @@ pub(super) enum PickerTarget {
     Vaults(Vec<crate::settings::RecentVault>),
     /// Folders to move a file into, with the file's path.
     Folders { path: String, folders: Vec<String> },
+    /// ssh hosts to connect to, to pick a folder there.
+    Hosts(Vec<super::remote::RemoteHost>),
+    /// The folders in a folder of a remote home, and what each item does.
+    RemoteFolders { browse: std::rc::Rc<super::remote::RemoteBrowse>, folder: String, choices: Vec<super::remote::FolderChoice> },
 }
 
 pub(super) struct Picker {
@@ -75,6 +79,7 @@ pub(super) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Toggle reading view", Box::new(ToggleReadingView)),
         ("Open settings", Box::new(OpenSettings)),
         ("Open another vault", Box::new(OpenVault)),
+        ("Open remote vault (ssh)", Box::new(OpenRemote)),
         ("Open graph view", Box::new(OpenGraph)),
         ("Show local graph", Box::new(ShowLocalGraph)),
         ("Show bookmarks", Box::new(ShowBookmarks)),
@@ -284,6 +289,22 @@ impl Workspace {
                     Err(error) => self.status = Some(error),
                 }
             }
+            PickerTarget::Hosts(hosts) => {
+                let host = match selected {
+                    Some(index) if !shift => Some(hosts[index].clone()),
+                    _ => super::remote::parse_host(&query),
+                };
+                match host {
+                    Some(host) => self.connect_remote(host, window, cx),
+                    None if !query.is_empty() => self.status = Some(format!("Not a host or an ssh command: {query}")),
+                    None => {}
+                }
+            }
+            PickerTarget::RemoteFolders { browse, folder, choices } => {
+                let typed = (shift || selected.is_none()).then_some(query).filter(|query| !query.is_empty());
+                let choice = selected.and_then(|index| choices.get(index));
+                self.choose_remote_folder(browse, folder, choice, typed, window, cx);
+            }
             PickerTarget::Folders { path, folders } => {
                 if let Some(index) = selected {
                     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
@@ -366,6 +387,10 @@ impl Workspace {
             (PickerTarget::Commands(_), _) => "Enter to run, Esc to close".to_string(),
             (PickerTarget::Templates(_), _) => "Enter to insert at the cursor, Esc to close".to_string(),
             (PickerTarget::Folders { .. }, _) => "Enter to move the note there, Esc to close".to_string(),
+            (PickerTarget::Hosts(_), _) => "Enter to connect, Shift+Enter to connect to what is typed, Esc to close".to_string(),
+            (PickerTarget::RemoteFolders { .. }, _) => {
+                "Enter to open or go into a folder, Shift+Enter to open the path typed, Esc to close".to_string()
+            }
             (PickerTarget::Vaults(_), _) => {
                 "Enter to open in a new window; type a folder or ssh://host/folder and Shift+Enter to open it".to_string()
             }
