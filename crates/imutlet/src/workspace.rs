@@ -23,6 +23,7 @@ use crate::ui::text_input::{Cancel, Confirm};
 use crate::ui::{TextInput, TextInputEvent};
 
 mod cache;
+mod daily;
 mod files;
 mod find;
 mod links;
@@ -61,7 +62,11 @@ actions!(
         ShowBacklinks,
         ShowOutgoingLinks,
         ShowOutline,
-        ShowTags
+        ShowTags,
+        OpenDailyNote,
+        OpenPreviousDailyNote,
+        OpenNextDailyNote,
+        InsertTemplate
     ]
 );
 
@@ -292,6 +297,7 @@ pub struct Workspace {
     right_sidebar: bool,
     panel: Panel,
     backlinks: Option<std::rc::Rc<Backlinks>>,
+    vault_settings: daily::VaultSettings,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -363,6 +369,7 @@ impl Workspace {
             right_sidebar: true,
             panel: Panel::Backlinks,
             backlinks: None,
+            vault_settings: daily::VaultSettings::default(),
             _tasks: vec![connected],
             _subscriptions: vec![search_subscription],
         };
@@ -389,6 +396,7 @@ impl Workspace {
         self.fs = Some(fs);
         self.status = watching.map(|error| format!("Changes made elsewhere will not show: {error}"));
         self.expanded.insert(String::new());
+        self.load_vault_settings(cx);
         self.load_dir(String::new(), cx);
         self.run(cx, walk, |this, files, cx| {
             for path in files {
@@ -462,6 +470,9 @@ impl Workspace {
         }
         self.reload_changed(&paths, cx);
         self.refresh_cache(&paths, cx);
+        if paths.iter().any(|path| path == daily::SETTINGS_PATH) {
+            self.load_vault_settings(cx);
+        }
     }
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -739,6 +750,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowOutgoingLinks, _, cx| this.show_panel(Panel::Links, cx)))
             .on_action(cx.listener(|this, _: &ShowOutline, _, cx| this.show_panel(Panel::Outline, cx)))
             .on_action(cx.listener(|this, _: &ShowTags, _, cx| this.show_panel(Panel::Tags, cx)))
+            .on_action(cx.listener(|this, _: &OpenDailyNote, _, cx| this.open_daily(0, cx)))
+            .on_action(cx.listener(|this, _: &OpenPreviousDailyNote, _, cx| this.step_daily(false, cx)))
+            .on_action(cx.listener(|this, _: &OpenNextDailyNote, _, cx| this.step_daily(true, cx)))
+            .on_action(cx.listener(|this, _: &InsertTemplate, window, cx| this.open_templates(window, cx)))
             .child(self.render_sidebar(cx))
             .child(
                 div()

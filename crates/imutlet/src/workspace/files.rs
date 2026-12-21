@@ -247,18 +247,23 @@ impl Workspace {
     }
 
     pub(super) fn create_note(&mut self, path: String, cx: &mut Context<Self>) {
-        let target = path.clone();
+        self.create_note_with(path, String::new(), cx);
+    }
+
+    /// Makes a note with a text and opens it in the active tab.
+    pub(super) fn create_note_with(&mut self, path: String, text: String, cx: &mut Context<Self>) {
+        let (target, bytes) = (path.clone(), text.clone().into_bytes());
         let job = move |fs: &dyn Fs| {
             if fs.stat(&target)?.is_some() {
                 return Err(Error::Io(format!("{target} already exists")));
             }
-            fs.write(&target, b"", None).map(drop)
+            fs.write(&target, &bytes, None).map(drop)
         };
         self.run(cx, job, move |this, result, cx| match result {
             Ok(()) => {
                 this.overlay = None;
                 this.index_file(path.clone());
-                this.cache.put(path.clone(), "", 0);
+                this.cache.put(path.clone(), &text, 0);
                 this.reveal(&path, cx);
                 if let Some(id) = this.active_tab().map(|tab| tab.id) {
                     this.load(id, path, true, cx);

@@ -2743,6 +2743,8 @@ dependencies = [
  "imutlet_remote",
  "imutlet_text",
  "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

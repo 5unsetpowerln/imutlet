@@ -11,7 +11,7 @@ use gpui::{
 use super::files::{FileAction, Overlay, file_name};
 use super::tabs::OpenIn;
 use super::{
-    CloseTab, DeleteNote, FindInNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
+    CloseTab, DeleteNote, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
     Save, SplitRight, Workspace, join,
 };
 use crate::editor::{Redo, ToggleBold, ToggleItalic, Undo};
@@ -23,15 +23,17 @@ use crate::ui::{TextInput, TextInputEvent};
 const ROWS: usize = 12;
 
 pub(super) struct PickerItem {
-    label: String,
-    detail: String,
-    hint: String,
+    pub label: String,
+    pub detail: String,
+    pub hint: String,
 }
 
 pub(super) enum PickerTarget {
     /// Vault paths of notes, in the order of the items.
     Notes(Vec<String>),
     Commands(Vec<Box<dyn Action>>),
+    /// Vault paths of templates to insert.
+    Templates(Vec<String>),
 }
 
 pub(super) struct Picker {
@@ -60,6 +62,10 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Navigate forward", Box::new(GoForward)),
         ("Split right", Box::new(SplitRight)),
         ("Search the vault", Box::new(SearchVault)),
+        ("Open today's daily note", Box::new(OpenDailyNote)),
+        ("Open previous daily note", Box::new(OpenPreviousDailyNote)),
+        ("Open next daily note", Box::new(OpenNextDailyNote)),
+        ("Insert template", Box::new(InsertTemplate)),
         ("Find in note", Box::new(FindInNote)),
         ("Replace in note", Box::new(ReplaceInNote)),
         ("Toggle right sidebar", Box::new(ToggleRightSidebar)),
@@ -76,7 +82,7 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
 }
 
 impl Workspace {
-    fn open_picker(&mut self, placeholder: &str, items: Vec<PickerItem>, target: PickerTarget, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_picker(&mut self, placeholder: &str, items: Vec<PickerItem>, target: PickerTarget, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextInput::new(placeholder.to_string(), cx));
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &TextInputEvent, window, cx| match event {
             TextInputEvent::Changed => this.filter_picker(cx),
@@ -193,6 +199,11 @@ impl Workspace {
                     window.dispatch_action(actions[index].boxed_clone(), cx);
                 }
             }
+            PickerTarget::Templates(templates) => {
+                if let Some(index) = selected {
+                    self.insert_template(&templates[index], window, cx);
+                }
+            }
         }
     }
 
@@ -267,6 +278,7 @@ impl Workspace {
                 format!("Enter to open, {primary}+Enter in a new tab, Shift+Enter to create, Esc to close")
             }
             (PickerTarget::Commands(_), _) => "Enter to run, Esc to close".to_string(),
+            (PickerTarget::Templates(_), _) => "Enter to insert at the cursor, Esc to close".to_string(),
         };
         deferred(
             div()
