@@ -31,6 +31,7 @@ mod links;
 mod panels;
 mod picker;
 mod search;
+mod settings_view;
 mod suggest;
 mod tabs;
 
@@ -70,7 +71,8 @@ actions!(
         InsertTemplate,
         BookmarkNote,
         ShowBookmarks,
-        ToggleReadingView
+        ToggleReadingView,
+        OpenSettings
     ]
 );
 
@@ -97,6 +99,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("shift-f"), SearchVault, None),
         KeyBinding::new(primary!("f"), FindInNote, None),
         KeyBinding::new(primary!("e"), ToggleReadingView, None),
+        KeyBinding::new(primary!(","), OpenSettings, None),
         KeyBinding::new(primary!("h"), ReplaceInNote, None),
         KeyBinding::new(primary!("w"), CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -304,6 +307,7 @@ pub struct Workspace {
     panel: Panel,
     backlinks: Option<std::rc::Rc<Backlinks>>,
     vault_settings: daily::VaultSettings,
+    app_settings: crate::settings::AppSettings,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -376,6 +380,7 @@ impl Workspace {
             panel: Panel::Backlinks,
             backlinks: None,
             vault_settings: daily::VaultSettings::default(),
+            app_settings: crate::settings::AppSettings::load(),
             _tasks: vec![connected],
             _subscriptions: vec![search_subscription],
         };
@@ -764,6 +769,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &InsertTemplate, window, cx| this.open_templates(window, cx)))
             .on_action(cx.listener(|this, _: &BookmarkNote, _, cx| this.bookmark_active_note(cx)))
             .on_action(cx.listener(|this, _: &ToggleReadingView, _, cx| this.toggle_reading(cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &ShowBookmarks, _, cx| {
                 this.sidebar_mode = SidebarMode::Bookmarks;
                 cx.notify();

@@ -1,14 +1,70 @@
-//! Colors and fonts. One dark theme for now.
+//! Colors and fonts. The colours below are the dark theme's (Catppuccin Mocha);
+//! every colour is turned into one through `color` or `color_alpha`, which give the
+//! light theme's counterpart (Catppuccin Latte) while the light theme is on, so the
+//! whole app switches at once.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use gpui::{Font, FontFallbacks, Hsla, Rgba, font, rgb, rgba};
 use imutlet_highlight::Token;
 
+static LIGHT: AtomicBool = AtomicBool::new(false);
+/// The size of a note's text relative to the default, as f32 bits.
+static TEXT_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+pub fn set_light(light: bool) {
+    LIGHT.store(light, Ordering::Relaxed);
+}
+
+pub fn is_light() -> bool {
+    LIGHT.load(Ordering::Relaxed)
+}
+
+/// The size of a note's text; the default is 1.
+pub fn text_scale() -> f32 {
+    f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed))
+}
+
+pub fn set_text_scale(scale: f32) {
+    TEXT_SCALE.store(scale.clamp(0.5, 2.5).to_bits(), Ordering::Relaxed);
+}
+
+/// The light theme's colour for a dark theme's.
+fn light(hex: u32) -> u32 {
+    match hex {
+        0x1e1e2e => 0xeff1f5,
+        0x181825 => 0xe6e9ef,
+        0x11111b => 0xdce0e8,
+        0x313244 => 0xccd0da,
+        0xcdd6f4 => 0x4c4f69,
+        0xf2f4fd => 0x232634,
+        0x7f849c => 0x8c8fa1,
+        0x89b4fa => 0x1e66f5,
+        0xcba6f7 => 0x8839ef,
+        0xf5c2e7 => 0xea76cb,
+        0x585b70 => 0xacb0be,
+        0xbac2de => 0x5c5f77,
+        0xf5e0dc => 0xdc8a78,
+        0xf38ba8 => 0xd20f39,
+        0xa6e3a1 => 0x40a02b,
+        0x6c7086 => 0x9ca0b0,
+        0xfab387 => 0xfe640b,
+        0xf9e2af => 0xdf8e1d,
+        0x89dceb => 0x04a5e5,
+        0x94e2d5 => 0x179299,
+        0x9399b2 => 0x7c7f93,
+        0x74c7ec => 0x209fb5,
+        other => other,
+    }
+}
+
 pub fn color(hex: u32) -> Hsla {
-    rgb(hex).into()
+    rgb(if is_light() { light(hex) } else { hex }).into()
 }
 
 pub fn color_alpha(hex_with_alpha: u32) -> Hsla {
-    Rgba::from(rgba(hex_with_alpha)).into()
+    let hex = if is_light() { (light(hex_with_alpha >> 8) << 8) | (hex_with_alpha & 0xff) } else { hex_with_alpha };
+    Rgba::from(rgba(hex)).into()
 }
 
 pub const BACKGROUND: u32 = 0x1e1e2e;

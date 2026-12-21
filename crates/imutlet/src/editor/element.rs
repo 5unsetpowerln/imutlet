@@ -52,7 +52,20 @@ pub(super) struct RowStyle {
     indent: Pixels,
 }
 
+/// A row's style at the text size chosen in the settings.
 fn row_style(info: &LineInfo, active: bool) -> RowStyle {
+    let style = unscaled_row_style(info, active);
+    let scale = theme::text_scale();
+    RowStyle {
+        font_size: style.font_size * scale,
+        line_height: style.line_height * scale,
+        pad_top: style.pad_top * scale,
+        pad_bottom: style.pad_bottom * scale,
+        ..style
+    }
+}
+
+fn unscaled_row_style(info: &LineInfo, active: bool) -> RowStyle {
     let base = RowStyle {
         font_size: px(BASE_SIZE),
         line_height: px(BASE_SIZE * LINE_SPACING),
@@ -198,6 +211,7 @@ impl Editor {
         self.document.buffer().line(row).hash(&mut hasher);
         (active, kind_code(&info.kind), info.quote_depth, info.images.len()).hash(&mut hasher);
         f32::from(width).to_bits().hash(&mut hasher);
+        theme::text_scale().to_bits().hash(&mut hasher);
         hasher.finish()
     }
 

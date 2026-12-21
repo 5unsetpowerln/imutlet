@@ -77,6 +77,7 @@ impl Render for DragPreview {
 pub(super) enum Overlay {
     Menu(Menu),
     Picker(super::picker::Picker),
+    Settings(super::settings_view::SettingsDialog),
     Prompt(Prompt),
     Confirm(ConfirmDelete),
 }
@@ -524,6 +525,7 @@ impl Workspace {
         Some(match self.overlay.as_ref()? {
             Overlay::Menu(menu) => self.render_menu(menu, cx).into_any_element(),
             Overlay::Picker(picker) => self.render_picker(picker, cx).into_any_element(),
+            Overlay::Settings(dialog) => self.render_settings(dialog, cx),
             Overlay::Prompt(prompt) => {
                 let body = div()
                     .flex()
@@ -641,7 +643,7 @@ fn button(id: &'static str, label: &'static str, background: u32) -> gpui::State
 }
 
 /// A dialog over a dimmed window; a click outside it does nothing.
-fn modal(body: impl IntoElement, _cx: &mut Context<Workspace>) -> impl IntoElement {
+pub(super) fn modal(body: impl IntoElement, _cx: &mut Context<Workspace>) -> impl IntoElement {
     deferred(
         div()
             .id("modal")

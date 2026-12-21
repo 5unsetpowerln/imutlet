@@ -34,9 +34,10 @@ pub(super) fn layout_embed(text: &str, origin: Point<Pixels>, width: Pixels, win
             continue;
         }
         let display = display_line(line, info, false);
+        let size = SIZE * theme::text_scale();
         let (font_size, bold) = match info.kind {
-            LineKind::Heading(level) => (SIZE * [1.5, 1.3, 1.15, 1.05, 1.0, 1.0][(level.clamp(1, 6) - 1) as usize], true),
-            _ => (SIZE, false),
+            LineKind::Heading(level) => (size * [1.5, 1.3, 1.15, 1.05, 1.0, 1.0][(level.clamp(1, 6) - 1) as usize], true),
+            _ => (size, false),
         };
         let mono = matches!(info.kind, LineKind::Code | LineKind::Table);
         let mut runs = Vec::new();

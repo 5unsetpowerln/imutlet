@@ -1,5 +1,6 @@
 mod editor;
 mod fork;
+mod settings;
 mod theme;
 mod ui;
 mod workspace;
@@ -93,6 +94,7 @@ fn main() {
         return;
     }
     let Args { location, initial, .. } = args;
+    settings::AppSettings::load().apply();
     gpui_platform::application().run(move |cx: &mut App| {
         editor::bind_keys(cx);
         ui::text_input::bind_keys(cx);
