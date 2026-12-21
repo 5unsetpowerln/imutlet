@@ -91,7 +91,9 @@ fn row_style(info: &LineInfo, active: bool) -> RowStyle {
         LineKind::FenceOpen => RowStyle { font_size: px(11.), line_height: px(22.), ..code },
         LineKind::FenceClose => RowStyle { font_size: px(6.), line_height: px(8.), ..code },
         LineKind::Frontmatter => RowStyle { color: theme::MUTED, ..code },
-        LineKind::Table => RowStyle { mono: true, font_size: px(CODE_SIZE), line_height: px(CODE_SIZE * 1.6), ..base },
+        LineKind::Table | LineKind::TableDelimiter => {
+            RowStyle { mono: true, font_size: px(CODE_SIZE), line_height: px(CODE_SIZE * 1.6), ..base }
+        }
         LineKind::SetextUnderline if !active => RowStyle { font_size: px(4.), line_height: px(6.), ..base },
         _ => base,
     }
@@ -106,6 +108,7 @@ fn kind_code(kind: &LineKind) -> u8 {
         LineKind::Code => 3,
         LineKind::Rule => 4,
         LineKind::Table => 5,
+        LineKind::TableDelimiter => 8,
         LineKind::Frontmatter => 6,
         LineKind::SetextUnderline => 7,
     }

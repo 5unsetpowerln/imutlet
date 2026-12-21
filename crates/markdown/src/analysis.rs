@@ -51,6 +51,8 @@ pub enum LineKind {
     Code,
     Rule,
     Table,
+    /// The `|---|:---:|` row under a table's header.
+    TableDelimiter,
     /// The YAML front matter, with its --- lines.
     Frontmatter,
     /// The === or --- line under a setext heading.
@@ -73,6 +75,87 @@ pub struct LinkRef {
     pub wiki: bool,
 }
 
+/// How a table column's cells are aligned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Alignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableBlock {
+    /// Every row of the table: the header, the delimiter row and the body.
+    pub rows: RangeInclusive<usize>,
+    pub alignments: Vec<Alignment>,
+}
+
+/// The kinds of callout drawn in their own colours; other names are
+/// drawn as notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalloutKind {
+    Note,
+    Abstract,
+    Info,
+    Todo,
+    Tip,
+    Success,
+    Question,
+    Warning,
+    Failure,
+    Danger,
+    Bug,
+    Example,
+    Quote,
+}
+
+impl CalloutKind {
+    pub fn from_name(name: &str) -> CalloutKind {
+        match name.to_ascii_lowercase().as_str() {
+            "abstract" | "summary" | "tldr" => CalloutKind::Abstract,
+            "info" => CalloutKind::Info,
+            "todo" => CalloutKind::Todo,
+            "tip" | "hint" | "important" => CalloutKind::Tip,
+            "success" | "check" | "done" => CalloutKind::Success,
+            "question" | "help" | "faq" => CalloutKind::Question,
+            "warning" | "caution" | "attention" => CalloutKind::Warning,
+            "failure" | "fail" | "missing" => CalloutKind::Failure,
+            "danger" | "error" => CalloutKind::Danger,
+            "bug" => CalloutKind::Bug,
+            "example" => CalloutKind::Example,
+            "quote" | "cite" => CalloutKind::Quote,
+            _ => CalloutKind::Note,
+        }
+    }
+
+    /// The title shown when the callout gives none.
+    pub fn label(self) -> &'static str {
+        match self {
+            CalloutKind::Note => "Note",
+            CalloutKind::Abstract => "Abstract",
+            CalloutKind::Info => "Info",
+            CalloutKind::Todo => "Todo",
+            CalloutKind::Tip => "Tip",
+            CalloutKind::Success => "Success",
+            CalloutKind::Question => "Question",
+            CalloutKind::Warning => "Warning",
+            CalloutKind::Failure => "Failure",
+            CalloutKind::Danger => "Danger",
+            CalloutKind::Bug => "Bug",
+            CalloutKind::Example => "Example",
+            CalloutKind::Quote => "Quote",
+        }
+    }
+}
+
+/// A line of a callout: its kind, and whether it is the title line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalloutLine {
+    pub kind: CalloutKind,
+    pub title: bool,
+}
+
 /// The `[ ]` or `[x]` of a task item, relative to the start of the line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRef {
@@ -85,6 +168,10 @@ pub struct TaskRef {
 pub struct LineInfo {
     pub kind: LineKind,
     pub quote_depth: u8,
+    /// The callout this line belongs to, when its quote opens with `[!kind]`.
+    pub callout: Option<CalloutLine>,
+    /// The table this line belongs to, as an index into `Analysis::tables`.
+    pub table: Option<usize>,
     /// The code block this line belongs to, as an index into `Analysis::code_blocks`.
     pub code_block: Option<usize>,
     /// Styled ranges. They may overlap; overlapping styles combine.
@@ -111,18 +198,20 @@ pub struct CodeBlock {
 pub struct Analysis {
     pub lines: Vec<LineInfo>,
     pub code_blocks: Vec<CodeBlock>,
+    pub tables: Vec<TableBlock>,
     pub frontmatter: Option<RangeInclusive<usize>>,
 }
 
 impl Analysis {
     /// The rows shown as raw markdown when the selection covers `rows`: the rows
-    /// themselves, widened to whole code blocks and front matter, whose fences make
-    /// sense only together.
+    /// themselves, widened to whole code blocks, tables and front matter, whose rows
+    /// make sense only together.
     pub fn active_rows(&self, rows: RangeInclusive<usize>) -> RangeInclusive<usize> {
         let mut start = *rows.start();
         let mut end = *rows.end();
         let blocks = self.code_blocks.iter().map(|block| block.rows.clone());
-        for block in blocks.chain(self.frontmatter.clone()) {
+        let tables = self.tables.iter().map(|table| table.rows.clone());
+        for block in blocks.chain(tables).chain(self.frontmatter.clone()) {
             if *block.start() <= end && start <= *block.end() {
                 start = start.min(*block.start());
                 end = end.max(*block.end());
@@ -140,6 +229,7 @@ pub fn analyze(text: &str) -> Analysis {
         lines: vec![LineInfo::default(); line_starts.len()],
         line_starts,
         code_blocks: Vec::new(),
+        tables: Vec::new(),
         frontmatter: None,
         open: Vec::new(),
         in_code_block: false,
@@ -158,6 +248,7 @@ pub fn analyze(text: &str) -> Analysis {
     Analysis {
         lines: analyzer.lines,
         code_blocks: analyzer.code_blocks,
+        tables: analyzer.tables,
         frontmatter: analyzer.frontmatter,
     }
 }
@@ -175,6 +266,7 @@ struct Analyzer<'a> {
     line_starts: Vec<usize>,
     lines: Vec<LineInfo>,
     code_blocks: Vec<CodeBlock>,
+    tables: Vec<TableBlock>,
     frontmatter: Option<RangeInclusive<usize>>,
     open: Vec<Open>,
     in_code_block: bool,
@@ -289,10 +381,25 @@ impl Analyzer<'_> {
             Tag::CodeBlock(kind) => self.code_block(kind, &range),
             Tag::BlockQuote(_) => self.block_quote(&range),
             Tag::Item => self.list_item(range.start),
-            Tag::Table(_) => {
-                for row in self.row(range.start)..=self.last_row(&range) {
+            Tag::Table(alignments) => {
+                let rows = self.row(range.start)..=self.last_row(&range);
+                let index = self.tables.len();
+                for row in rows.clone() {
                     self.lines[row].kind = LineKind::Table;
+                    self.lines[row].table = Some(index);
                 }
+                if *rows.start() < *rows.end() {
+                    self.lines[rows.start() + 1].kind = LineKind::TableDelimiter;
+                }
+                let alignments = alignments
+                    .into_iter()
+                    .map(|alignment| match alignment {
+                        pulldown_cmark::Alignment::Center => Alignment::Center,
+                        pulldown_cmark::Alignment::Right => Alignment::Right,
+                        _ => Alignment::Left,
+                    })
+                    .collect();
+                self.tables.push(TableBlock { rows, alignments });
             }
             Tag::MetadataBlock(_) => {
                 let rows = self.row(range.start)..=self.last_row(&range);
@@ -460,6 +567,47 @@ impl Analyzer<'_> {
             self.lines[row].quote_depth = depth;
             self.marker(line.start..line.start + prefix);
             self.span(line.start + prefix..line.end, Style::QUOTE);
+        }
+        self.callout(range);
+    }
+
+    /// A quote whose first line opens with `[!kind]` is a callout: the marker is
+    /// hidden, and the rest of the line, or the kind's name, is its title.
+    fn callout(&mut self, range: &Range<usize>) {
+        let first = self.row(range.start);
+        if self.lines[first].callout.is_some() || self.lines[first].quote_depth != 1 {
+            return;
+        }
+        let line = self.line_range(first);
+        let text = &self.text[line.clone()];
+        let content = text.trim_start_matches([' ', '>']);
+        let start = line.start + text.len() - content.len();
+        let Some(name) = content.strip_prefix("[!").and_then(|rest| rest.split_once(']')).map(|(name, _)| name) else {
+            return;
+        };
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return;
+        }
+        let kind = CalloutKind::from_name(name);
+        let mut marker_end = start + 2 + name.len() + 1;
+        if self.text[marker_end..line.end].starts_with(['+', '-']) {
+            marker_end += 1;
+        }
+        let title_start = marker_end + (self.text[marker_end..line.end].len() - self.text[marker_end..line.end].trim_start().len());
+        if title_start < line.end {
+            self.marker(start..title_start);
+            self.span(title_start..line.end, Style::BOLD);
+        } else {
+            let relative = start - line.start..line.end - line.start;
+            self.lines[first].spans.push((relative.clone(), Style::MARKER));
+            self.lines[first].replacements.push((relative, kind.label()));
+        }
+        let last = self.last_row(range);
+        for row in first..=last {
+            if self.lines[row].quote_depth == 0 && row != first {
+                break;
+            }
+            self.lines[row].callout = Some(CalloutLine { kind, title: row == first });
         }
     }
 

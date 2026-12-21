@@ -9,7 +9,10 @@ mod links;
 mod list;
 mod meta;
 
-pub use analysis::{Analysis, CodeBlock, ImageRef, LineInfo, LineKind, LinkRef, Style, TaskRef, analyze};
+pub use analysis::{
+    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, ImageRef, LineInfo, LineKind, LinkRef, Style, TableBlock, TaskRef,
+    analyze,
+};
 pub use display::{DisplayLine, display_line};
 pub use links::{LinkSpan, links};
 pub use list::{ListContinuation, continue_line};

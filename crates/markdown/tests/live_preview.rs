@@ -1,5 +1,6 @@
 use imutlet_markdown::{
-    Analysis, BULLET, DisplayLine, LineKind, Style, TASK_DONE, TASK_OPEN, analyze, display_line,
+    Alignment, Analysis, BULLET, CalloutKind, CalloutLine, DisplayLine, LineKind, Style, TASK_DONE, TASK_OPEN, analyze,
+    display_line,
 };
 
 fn line(text: &str, row: usize) -> &str {
@@ -156,4 +157,31 @@ fn japanese_emphasis() {
     let shown = shown(text, &analysis, 0);
     assert_eq!(shown.text, "\u{65e5}\u{672c}\u{8a9e}");
     assert_eq!(styled(&shown, Style::BOLD), ["\u{65e5}\u{672c}"]);
+}
+
+#[test]
+fn tables_know_their_rows_and_alignments() {
+    let text = "intro\n\n| a | b | c |\n|:--|:-:|--:|\n| 1 | 2 | 3 |\n\nafter";
+    let analysis = analyze(text);
+    assert_eq!(analysis.tables.len(), 1);
+    let table = &analysis.tables[0];
+    assert_eq!(table.rows, 2..=4);
+    assert_eq!(table.alignments, [Alignment::Left, Alignment::Center, Alignment::Right]);
+    assert_eq!(analysis.lines[3].kind, LineKind::TableDelimiter);
+    assert_eq!(analysis.lines[4].table, Some(0));
+    // The cursor on any row shows the whole table as source.
+    assert_eq!(analysis.active_rows(4..=4), 2..=4);
+}
+
+#[test]
+fn callouts_hide_their_marker_and_title_the_quote() {
+    let text = "> [!warning]- Mind the gap\n> body line\n\n> [!tip]\n> more\n\n> plain quote";
+    let analysis = analyze(text);
+    let warning = Some(CalloutLine { kind: CalloutKind::Warning, title: true });
+    assert_eq!(analysis.lines[0].callout, warning);
+    assert_eq!(analysis.lines[1].callout, Some(CalloutLine { kind: CalloutKind::Warning, title: false }));
+    assert_eq!(shown(text, &analysis, 0).text, "Mind the gap");
+    assert_eq!(styled(&shown(text, &analysis, 0), Style::BOLD), ["Mind the gap"]);
+    assert_eq!(shown(text, &analysis, 3).text, "Tip");
+    assert_eq!(analysis.lines[6].callout, None);
 }
