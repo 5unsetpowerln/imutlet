@@ -1,0 +1,536 @@
+use std::ops::{BitOr, Range, RangeInclusive};
+
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+
+use crate::{BULLET, TASK_DONE, TASK_OPEN};
+
+/// Inline styles, combined as bit flags because they nest (a link in bold in a quote).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Style(u16);
+
+impl Style {
+    pub const PLAIN: Style = Style(0);
+    pub const BOLD: Style = Style(1 << 0);
+    pub const ITALIC: Style = Style(1 << 1);
+    pub const STRIKE: Style = Style(1 << 2);
+    pub const CODE: Style = Style(1 << 3);
+    pub const LINK: Style = Style(1 << 4);
+    /// Markdown syntax, shown dimmed on the line that holds the cursor.
+    pub const MARKER: Style = Style(1 << 5);
+    pub const TAG: Style = Style(1 << 6);
+    pub const HIGHLIGHT: Style = Style(1 << 7);
+    pub const MATH: Style = Style(1 << 8);
+    pub const HTML: Style = Style(1 << 9);
+    /// A bullet glyph or the number of an ordered list item.
+    pub const LIST_MARKER: Style = Style(1 << 10);
+    pub const QUOTE: Style = Style(1 << 11);
+
+    pub fn contains(self, other: Style) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for Style {
+    type Output = Style;
+
+    fn bitor(self, other: Style) -> Style {
+        Style(self.0 | other.0)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LineKind {
+    /// Paragraphs, list items and blank lines.
+    #[default]
+    Text,
+    Heading(u8),
+    /// The ``` or ~~~ line that opens a fenced code block.
+    FenceOpen,
+    FenceClose,
+    /// A line of code inside a code block.
+    Code,
+    Rule,
+    Table,
+    /// The YAML front matter, with its --- lines.
+    Frontmatter,
+    /// The === or --- line under a setext heading.
+    SetextUnderline,
+}
+
+/// An image in a line. `range` is relative to the start of the line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRef {
+    pub source: String,
+    pub range: Range<usize>,
+    /// `![[file.png]]` rather than `![alt](file.png)`.
+    pub wiki: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkRef {
+    pub target: String,
+    pub range: Range<usize>,
+    pub wiki: bool,
+}
+
+/// The `[ ]` or `[x]` of a task item, relative to the start of the line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskRef {
+    pub range: Range<usize>,
+    pub checked: bool,
+}
+
+/// What one source line looks like. Ranges are byte ranges relative to the line start.
+#[derive(Clone, Debug, Default)]
+pub struct LineInfo {
+    pub kind: LineKind,
+    pub quote_depth: u8,
+    /// The code block this line belongs to, as an index into `Analysis::code_blocks`.
+    pub code_block: Option<usize>,
+    /// Styled ranges. They may overlap; overlapping styles combine.
+    pub spans: Vec<(Range<usize>, Style)>,
+    /// Syntax hidden while the cursor is not on the line.
+    pub hidden: Vec<Range<usize>>,
+    /// Syntax shown as a glyph while the cursor is not on the line.
+    pub replacements: Vec<(Range<usize>, &'static str)>,
+    pub images: Vec<ImageRef>,
+    pub links: Vec<LinkRef>,
+    pub task: Option<TaskRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeBlock {
+    pub language: Option<String>,
+    /// Every row of the block, its fences included.
+    pub rows: RangeInclusive<usize>,
+    /// The byte range of the code in the document, without the fences.
+    pub content: Range<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Analysis {
+    pub lines: Vec<LineInfo>,
+    pub code_blocks: Vec<CodeBlock>,
+    pub frontmatter: Option<RangeInclusive<usize>>,
+}
+
+impl Analysis {
+    /// The rows shown as raw markdown when the selection covers `rows`: the rows
+    /// themselves, widened to whole code blocks and front matter, whose fences make
+    /// sense only together.
+    pub fn active_rows(&self, rows: RangeInclusive<usize>) -> RangeInclusive<usize> {
+        let mut start = *rows.start();
+        let mut end = *rows.end();
+        let blocks = self.code_blocks.iter().map(|block| block.rows.clone());
+        for block in blocks.chain(self.frontmatter.clone()) {
+            if *block.start() <= end && start <= *block.end() {
+                start = start.min(*block.start());
+                end = end.max(*block.end());
+            }
+        }
+        start..=end
+    }
+}
+
+pub fn analyze(text: &str) -> Analysis {
+    let mut line_starts = vec![0];
+    line_starts.extend(text.match_indices('\n').map(|(index, _)| index + 1));
+    let mut analyzer = Analyzer {
+        text,
+        lines: vec![LineInfo::default(); line_starts.len()],
+        line_starts,
+        code_blocks: Vec::new(),
+        frontmatter: None,
+        open: Vec::new(),
+        in_code_block: false,
+    };
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_GFM
+        | Options::ENABLE_WIKILINKS;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        analyzer.event(event, range);
+    }
+    Analysis {
+        lines: analyzer.lines,
+        code_blocks: analyzer.code_blocks,
+        frontmatter: analyzer.frontmatter,
+    }
+}
+
+/// An open inline container and the extent of what it holds, from which its
+/// opening and closing syntax is found: whatever lies outside the content.
+struct Open {
+    range: Range<usize>,
+    inner: Option<Range<usize>>,
+    link: Option<(String, bool)>,
+}
+
+struct Analyzer<'a> {
+    text: &'a str,
+    line_starts: Vec<usize>,
+    lines: Vec<LineInfo>,
+    code_blocks: Vec<CodeBlock>,
+    frontmatter: Option<RangeInclusive<usize>>,
+    open: Vec<Open>,
+    in_code_block: bool,
+}
+
+impl Analyzer<'_> {
+    fn row(&self, offset: usize) -> usize {
+        self.line_starts.partition_point(|&start| start <= offset) - 1
+    }
+
+    fn line_range(&self, row: usize) -> Range<usize> {
+        let start = self.line_starts[row];
+        let end = self
+            .line_starts
+            .get(row + 1)
+            .map_or(self.text.len(), |next| next - 1);
+        start..end
+    }
+
+    /// The last row a range touches: a range that ends just after a '\n' ends on the
+    /// row of that '\n'.
+    fn last_row(&self, range: &Range<usize>) -> usize {
+        self.row(range.end.saturating_sub(1).max(range.start))
+    }
+
+    /// Splits a document range into the line-relative pieces it covers.
+    fn per_line(&self, range: &Range<usize>) -> Vec<(usize, Range<usize>)> {
+        if range.is_empty() {
+            return Vec::new();
+        }
+        (self.row(range.start)..=self.last_row(range))
+            .filter_map(|row| {
+                let line = self.line_range(row);
+                let start = range.start.max(line.start);
+                let end = range.end.min(line.end);
+                (start < end).then(|| (row, start - line.start..end - line.start))
+            })
+            .collect()
+    }
+
+    fn span(&mut self, range: Range<usize>, style: Style) {
+        for (row, relative) in self.per_line(&range) {
+            self.lines[row].spans.push((relative, style));
+        }
+    }
+
+    /// Hides syntax while the line is inactive and dims it while it is active.
+    fn marker(&mut self, range: Range<usize>) {
+        for (row, relative) in self.per_line(&range) {
+            self.lines[row].spans.push((relative.clone(), Style::MARKER));
+            self.lines[row].hidden.push(relative);
+        }
+    }
+
+    fn extend_inner(&mut self, range: &Range<usize>) {
+        if let Some(open) = self.open.last_mut() {
+            open.inner = Some(match &open.inner {
+                Some(inner) => inner.start.min(range.start)..inner.end.max(range.end),
+                None => range.clone(),
+            });
+        }
+    }
+
+    fn event(&mut self, event: Event, range: Range<usize>) {
+        match event {
+            Event::Start(tag) => {
+                self.extend_inner(&range);
+                self.start(tag, range.clone());
+            }
+            Event::End(tag) => self.end(tag),
+            Event::Text(_) => {
+                self.extend_inner(&range);
+                if !self.in_code_block && !self.open.iter().any(|open| open.link.is_some()) {
+                    self.scan_text(range);
+                }
+            }
+            Event::Code(_) => {
+                self.extend_inner(&range);
+                self.span(range.clone(), Style::CODE);
+                let ticks = self.text[range.clone()].bytes().take_while(|&b| b == b'`').count();
+                if ticks * 2 < range.len() {
+                    self.marker(range.start..range.start + ticks);
+                    self.marker(range.end - ticks..range.end);
+                }
+            }
+            Event::InlineMath(_) | Event::DisplayMath(_) => {
+                self.extend_inner(&range);
+                self.span(range, Style::MATH);
+            }
+            Event::Html(_) | Event::InlineHtml(_) => {
+                self.extend_inner(&range);
+                self.span(range, Style::HTML);
+            }
+            Event::FootnoteReference(_) => {
+                self.extend_inner(&range);
+                self.span(range, Style::LINK);
+            }
+            Event::Rule => {
+                let row = self.row(range.start);
+                self.lines[row].kind = LineKind::Rule;
+                let line = self.line_range(row);
+                self.marker(line);
+            }
+            Event::TaskListMarker(checked) => self.task(range, checked),
+            Event::SoftBreak | Event::HardBreak => self.extend_inner(&range),
+        }
+    }
+
+    fn start(&mut self, tag: Tag, range: Range<usize>) {
+        match tag {
+            Tag::Heading { level, .. } => self.heading(level as u8, &range),
+            Tag::CodeBlock(kind) => self.code_block(kind, &range),
+            Tag::BlockQuote(_) => self.block_quote(&range),
+            Tag::Item => self.list_item(range.start),
+            Tag::Table(_) => {
+                for row in self.row(range.start)..=self.last_row(&range) {
+                    self.lines[row].kind = LineKind::Table;
+                }
+            }
+            Tag::MetadataBlock(_) => {
+                let rows = self.row(range.start)..=self.last_row(&range);
+                for row in rows.clone() {
+                    self.lines[row].kind = LineKind::Frontmatter;
+                }
+                self.frontmatter = Some(rows);
+                self.in_code_block = true;
+            }
+            Tag::Emphasis
+            | Tag::Strong
+            | Tag::Strikethrough
+            | Tag::Superscript
+            | Tag::Subscript => self.open.push(Open { range, inner: None, link: None }),
+            Tag::Link { link_type, dest_url, .. } | Tag::Image { link_type, dest_url, .. } => {
+                let wiki = matches!(link_type, LinkType::WikiLink { .. });
+                self.open.push(Open {
+                    range,
+                    inner: None,
+                    link: Some((dest_url.to_string(), wiki)),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd) {
+        let style = match tag {
+            TagEnd::Emphasis => Some(Style::ITALIC),
+            TagEnd::Strong => Some(Style::BOLD),
+            TagEnd::Strikethrough => Some(Style::STRIKE),
+            TagEnd::Superscript | TagEnd::Subscript => Some(Style::PLAIN),
+            TagEnd::Link => Some(Style::LINK),
+            TagEnd::Image => None,
+            TagEnd::CodeBlock | TagEnd::MetadataBlock(_) => {
+                self.in_code_block = false;
+                return;
+            }
+            _ => return,
+        };
+        let Some(open) = self.open.pop() else {
+            return;
+        };
+        let range = open.range.clone();
+        self.extend_inner(&range);
+        let Some(style) = style else {
+            // An image: hidden entirely while inactive; the view shows the picture.
+            self.marker(range.clone());
+            if let Some((source, wiki)) = open.link {
+                let row = self.row(range.start);
+                let start = self.line_starts[row];
+                let end = range.end.min(self.line_range(row).end);
+                self.lines[row].images.push(ImageRef { source, range: range.start - start..end - start, wiki });
+            }
+            return;
+        };
+        let Some(inner) = open.inner.filter(|inner| !inner.is_empty()) else {
+            self.span(range, style);
+            return;
+        };
+        self.span(inner.clone(), style);
+        self.marker(range.start..inner.start);
+        self.marker(inner.end..range.end);
+        if let Some((target, wiki)) = open.link {
+            let row = self.row(range.start);
+            let start = self.line_starts[row];
+            let end = range.end.min(self.line_range(row).end);
+            self.lines[row].links.push(LinkRef { target, range: range.start - start..end - start, wiki });
+        }
+    }
+
+    fn heading(&mut self, level: u8, range: &Range<usize>) {
+        let first = self.row(range.start);
+        let last = self.last_row(range);
+        let line = self.line_range(first);
+        let text = &self.text[line.clone()];
+        let indent = text.len() - text.trim_start_matches(' ').len();
+        if text[indent..].starts_with('#') {
+            self.lines[first].kind = LineKind::Heading(level);
+            let hashes = text[indent..].bytes().take_while(|&b| b == b'#').count();
+            let spaces = text[indent + hashes..].bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            self.marker(line.start..line.start + indent + hashes + spaces);
+            // An optional closing sequence: " ##" at the end of the line
+            let trimmed = text.trim_end();
+            let closing = trimmed.bytes().rev().take_while(|&b| b == b'#').count();
+            let before = trimmed.len() - closing;
+            if closing > 0 && before > indent + hashes && text[..before].ends_with([' ', '\t']) {
+                let space_start = text[..before].trim_end().len();
+                self.marker(line.start + space_start..line.end);
+            }
+        } else {
+            for row in first..last {
+                self.lines[row].kind = LineKind::Heading(level);
+            }
+            self.lines[last].kind = LineKind::SetextUnderline;
+            let underline = self.line_range(last);
+            self.marker(underline);
+        }
+    }
+
+    fn code_block(&mut self, kind: CodeBlockKind, range: &Range<usize>) {
+        self.in_code_block = true;
+        let first = self.row(range.start);
+        let last = self.last_row(range);
+        let index = self.code_blocks.len();
+        let (language, content_rows) = match kind {
+            CodeBlockKind::Fenced(info) => {
+                let language = info.split_whitespace().next().map(str::to_string);
+                self.lines[first].kind = LineKind::FenceOpen;
+                // The block is closed when its last line is a run of at least three of the
+                // opening fence's character (` or ~); an unclosed block runs to the end.
+                let fence = self.text[self.line_range(first)].trim_start().chars().next().unwrap_or('`');
+                let closing = self.text[self.line_range(last)].trim_start();
+                let closed = last > first && closing.chars().take_while(|&c| c == fence).count() >= 3;
+                if closed {
+                    self.lines[last].kind = LineKind::FenceClose;
+                }
+                let end = if closed { last } else { last + 1 };
+                (language, first + 1..end)
+            }
+            CodeBlockKind::Indented => (None, first..last + 1),
+        };
+        for row in first..=last {
+            self.lines[row].code_block = Some(index);
+            let line = self.line_range(row);
+            if content_rows.contains(&row) {
+                self.lines[row].kind = LineKind::Code;
+                self.span(line, Style::CODE);
+            } else {
+                self.marker(line);
+            }
+        }
+        let content = if content_rows.is_empty() {
+            let start = self.line_range(first).end;
+            start..start
+        } else {
+            self.line_starts[content_rows.start]..self.line_range(content_rows.end - 1).end
+        };
+        self.code_blocks.push(CodeBlock { language, rows: first..=last, content });
+    }
+
+    fn block_quote(&mut self, range: &Range<usize>) {
+        for row in self.row(range.start)..=self.last_row(range) {
+            if self.lines[row].quote_depth > 0 {
+                continue; // already measured for an outer quote
+            }
+            let line = self.line_range(row);
+            let bytes = self.text[line.clone()].as_bytes();
+            let mut depth = 0;
+            let mut prefix = 0;
+            loop {
+                let spaces = bytes[prefix..].iter().take(3).take_while(|&&b| b == b' ').count();
+                if bytes.get(prefix + spaces) != Some(&b'>') {
+                    break;
+                }
+                depth += 1;
+                prefix += spaces + 1;
+                if bytes.get(prefix) == Some(&b' ') {
+                    prefix += 1;
+                }
+            }
+            if depth == 0 {
+                continue; // a lazy continuation line
+            }
+            self.lines[row].quote_depth = depth;
+            self.marker(line.start..line.start + prefix);
+            self.span(line.start + prefix..line.end, Style::QUOTE);
+        }
+    }
+
+    fn list_item(&mut self, start: usize) {
+        let row = self.row(start);
+        let line = self.line_range(row);
+        let rest = &self.text[start..line.end];
+        let bytes = rest.as_bytes();
+        let relative = start - line.start;
+        if matches!(bytes.first(), Some(b'-' | b'*' | b'+')) {
+            let marker = relative..relative + 1;
+            self.lines[row].spans.push((marker.clone(), Style::LIST_MARKER));
+            self.lines[row].replacements.push((marker, BULLET));
+        } else {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 && matches!(bytes.get(digits), Some(b'.' | b')')) {
+                self.lines[row].spans.push((relative..relative + digits + 1, Style::LIST_MARKER));
+            }
+        }
+    }
+
+    /// A task box replaces the item's bullet: the bullet and the space after it are
+    /// hidden, and the box is drawn as a glyph.
+    fn task(&mut self, range: Range<usize>, checked: bool) {
+        let row = self.row(range.start);
+        let line_start = self.line_starts[row];
+        let relative = range.start - line_start..range.end - line_start;
+        let info = &mut self.lines[row];
+        if let Some(index) = info
+            .replacements
+            .iter()
+            .rposition(|(marker, glyph)| *glyph == BULLET && marker.end <= relative.start)
+        {
+            let (marker, _) = info.replacements.remove(index);
+            info.hidden.push(marker.start..relative.start);
+        }
+        info.spans.push((relative.clone(), Style::LIST_MARKER));
+        info.replacements.push((relative.clone(), if checked { TASK_DONE } else { TASK_OPEN }));
+        info.task = Some(TaskRef { range: relative, checked });
+    }
+
+    /// Syntax that CommonMark does not know: `==highlight==` and `#tags`.
+    fn scan_text(&mut self, range: Range<usize>) {
+        let text = &self.text[range.clone()];
+        let mut search = 0;
+        while let Some(open) = text[search..].find("==").map(|i| search + i) {
+            let Some(close) = text[open + 2..].find("==").map(|i| open + 2 + i) else {
+                break;
+            };
+            if close > open + 2 {
+                self.span(range.start + open + 2..range.start + close, Style::HIGHLIGHT);
+                self.marker(range.start + open..range.start + open + 2);
+                self.marker(range.start + close..range.start + close + 2);
+            }
+            search = close + 2;
+        }
+        for (index, _) in text.match_indices('#') {
+            let absolute = range.start + index;
+            let preceded_by_space = self.text[..absolute].chars().next_back().is_none_or(char::is_whitespace);
+            if !preceded_by_space {
+                continue;
+            }
+            let length: usize = text[index + 1..]
+                .chars()
+                .take_while(|&c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+                .map(char::len_utf8)
+                .sum();
+            let name = &text[index + 1..index + 1 + length];
+            if length > 0 && !name.bytes().all(|b| b.is_ascii_digit()) {
+                self.span(absolute..absolute + 1 + length, Style::TAG);
+            }
+        }
+    }
+}

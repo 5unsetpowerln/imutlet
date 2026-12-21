@@ -1,0 +1,18 @@
+//! What the editor needs to know about the markdown of a note to show it as live
+//! preview: for each source line, how it is styled, which syntax is hidden and which
+//! is replaced by a glyph when the cursor is elsewhere, and the images, links and
+//! code blocks it holds.
+
+mod analysis;
+mod display;
+mod list;
+
+pub use analysis::{Analysis, CodeBlock, ImageRef, LineInfo, LineKind, LinkRef, Style, TaskRef, analyze};
+pub use display::{DisplayLine, display_line};
+pub use list::{ListContinuation, continue_line};
+
+/// The glyph shown instead of a bullet list marker.
+pub const BULLET: &str = "\u{2022}";
+/// The glyphs shown instead of an open and a done task box.
+pub const TASK_OPEN: &str = "\u{2610}";
+pub const TASK_DONE: &str = "\u{2611}";

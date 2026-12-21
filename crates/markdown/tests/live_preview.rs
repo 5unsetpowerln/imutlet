@@ -1,0 +1,159 @@
+use imutlet_markdown::{
+    Analysis, BULLET, DisplayLine, LineKind, Style, TASK_DONE, TASK_OPEN, analyze, display_line,
+};
+
+fn line(text: &str, row: usize) -> &str {
+    text.split('\n').nth(row).unwrap()
+}
+
+fn shown(text: &str, analysis: &Analysis, row: usize) -> DisplayLine {
+    display_line(line(text, row), &analysis.lines[row], false)
+}
+
+fn raw(text: &str, analysis: &Analysis, row: usize) -> DisplayLine {
+    display_line(line(text, row), &analysis.lines[row], true)
+}
+
+/// The pieces of the display text whose style holds `style`.
+fn styled(display: &DisplayLine, style: Style) -> Vec<&str> {
+    let mut offset = 0;
+    let mut pieces = Vec::new();
+    for &(len, run_style) in &display.runs {
+        if run_style.contains(style) {
+            pieces.push(&display.text[offset..offset + len]);
+        }
+        offset += len;
+    }
+    pieces
+}
+
+#[test]
+fn headings_hide_their_hashes_until_edited() {
+    let text = "## Title ##\nbody";
+    let analysis = analyze(text);
+    assert_eq!(analysis.lines[0].kind, LineKind::Heading(2));
+    assert_eq!(shown(text, &analysis, 0).text, "Title");
+    let raw = raw(text, &analysis, 0);
+    assert_eq!(raw.text, "## Title ##");
+    assert!(raw.is_identity());
+    assert_eq!(styled(&raw, Style::MARKER), ["## ", " ##"]);
+}
+
+#[test]
+fn nested_emphasis_code_and_links_show_without_markers() {
+    let text = "a ***b*** c `x` [text](http://e.com) [[Note|alias]] [[Plain]]";
+    let analysis = analyze(text);
+    let shown = shown(text, &analysis, 0);
+    assert_eq!(shown.text, "a b c x text alias Plain");
+    assert_eq!(styled(&shown, Style::BOLD | Style::ITALIC), ["b"]);
+    assert_eq!(styled(&shown, Style::CODE), ["x"]);
+    assert_eq!(styled(&shown, Style::LINK), ["text", "alias", "Plain"]);
+    let targets: Vec<(&str, bool)> = analysis.lines[0]
+        .links
+        .iter()
+        .map(|link| (link.target.as_str(), link.wiki))
+        .collect();
+    assert_eq!(targets, [("http://e.com", false), ("Note", true), ("Plain", true)]);
+}
+
+#[test]
+fn list_markers_and_task_boxes_become_glyphs() {
+    let text = "- [ ] todo\n- [x] done\n- item\n1. first";
+    let analysis = analyze(text);
+    assert_eq!(shown(text, &analysis, 0).text, format!("{TASK_OPEN} todo"));
+    assert_eq!(shown(text, &analysis, 1).text, format!("{TASK_DONE} done"));
+    assert_eq!(analysis.lines[1].task.as_ref().map(|task| task.checked), Some(true));
+    assert_eq!(analysis.lines[1].task.as_ref().map(|task| task.range.clone()), Some(2..5));
+    assert_eq!(shown(text, &analysis, 2).text, format!("{BULLET} item"));
+    assert_eq!(shown(text, &analysis, 3).text, "1. first");
+    assert_eq!(raw(text, &analysis, 0).text, "- [ ] todo");
+}
+
+#[test]
+fn quotes_hide_their_prefix_and_keep_their_depth() {
+    let text = "> quoted\n> > deeper";
+    let analysis = analyze(text);
+    assert_eq!(shown(text, &analysis, 0).text, "quoted");
+    assert_eq!(analysis.lines[0].quote_depth, 1);
+    assert_eq!(shown(text, &analysis, 1).text, "deeper");
+    assert_eq!(analysis.lines[1].quote_depth, 2);
+}
+
+#[test]
+fn code_blocks_know_their_language_rows_and_content() {
+    let text = "```rust\nfn main() {}\n```\nafter";
+    let analysis = analyze(text);
+    let kinds: Vec<&LineKind> = analysis.lines.iter().map(|line| &line.kind).collect();
+    assert_eq!(kinds, [&LineKind::FenceOpen, &LineKind::Code, &LineKind::FenceClose, &LineKind::Text]);
+    let block = &analysis.code_blocks[0];
+    assert_eq!(block.language.as_deref(), Some("rust"));
+    assert_eq!(block.rows, 0..=2);
+    assert_eq!(&text[block.content.clone()], "fn main() {}");
+    assert_eq!(shown(text, &analysis, 0).text, "");
+    assert_eq!(shown(text, &analysis, 1).text, "fn main() {}");
+    assert_eq!(analysis.active_rows(1..=1), 0..=2);
+    assert_eq!(analysis.active_rows(3..=3), 3..=3);
+}
+
+#[test]
+fn images_are_hidden_and_reported() {
+    let text = "![alt](img.png)\n![[pic.png]]";
+    let analysis = analyze(text);
+    assert_eq!(shown(text, &analysis, 0).text, "");
+    let image = &analysis.lines[0].images[0];
+    assert_eq!((image.source.as_str(), image.wiki, image.range.clone()), ("img.png", false, 0..15));
+    assert_eq!(shown(text, &analysis, 1).text, "");
+    let image = &analysis.lines[1].images[0];
+    assert_eq!((image.source.as_str(), image.wiki), ("pic.png", true));
+}
+
+#[test]
+fn offsets_map_between_display_and_source() {
+    let text = "x **bold** y";
+    let analysis = analyze(text);
+    let shown = shown(text, &analysis, 0);
+    assert_eq!(shown.text, "x bold y");
+    assert_eq!(shown.source_offset(2), 4); // the start of "bold", after the opening **
+    assert_eq!(shown.source_offset(5), 7);
+    assert_eq!(shown.source_offset(6), 10);
+    assert_eq!(shown.source_offset(8), 12);
+    assert_eq!(shown.display_offset(3), 2); // inside the opening ** collapses to its place
+    assert_eq!(shown.display_offset(9), 6);
+    assert_eq!(shown.display_offset(11), 7);
+    assert!(!shown.is_identity());
+}
+
+#[test]
+fn tags_and_highlights_beyond_commonmark() {
+    let text = "see #tag/sub and ==mark== #123";
+    let analysis = analyze(text);
+    let shown = shown(text, &analysis, 0);
+    assert_eq!(shown.text, "see #tag/sub and mark #123");
+    assert_eq!(styled(&shown, Style::TAG), ["#tag/sub"]);
+    assert_eq!(styled(&shown, Style::HIGHLIGHT), ["mark"]);
+}
+
+#[test]
+fn front_matter_rules_and_setext_headings() {
+    let text = "---\ntitle: x\n---\n# H\n\n---\n\nTitle\n===";
+    let analysis = analyze(text);
+    assert_eq!(analysis.lines[0].kind, LineKind::Frontmatter);
+    assert_eq!(analysis.lines[2].kind, LineKind::Frontmatter);
+    assert_eq!(analysis.active_rows(1..=1), 0..=2);
+    assert_eq!(analysis.lines[3].kind, LineKind::Heading(1));
+    assert_eq!(analysis.lines[5].kind, LineKind::Rule);
+    assert_eq!(shown(text, &analysis, 5).text, "");
+    assert_eq!(analysis.lines[7].kind, LineKind::Heading(1));
+    assert_eq!(analysis.lines[8].kind, LineKind::SetextUnderline);
+    assert_eq!(shown(text, &analysis, 8).text, "");
+}
+
+#[test]
+fn japanese_emphasis() {
+    // "**nihon**go": bold kanji followed by a kanji without spaces
+    let text = "**\u{65e5}\u{672c}**\u{8a9e}";
+    let analysis = analyze(text);
+    let shown = shown(text, &analysis, 0);
+    assert_eq!(shown.text, "\u{65e5}\u{672c}\u{8a9e}");
+    assert_eq!(styled(&shown, Style::BOLD), ["\u{65e5}\u{672c}"]);
+}

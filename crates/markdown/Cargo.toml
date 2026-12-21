@@ -1,0 +1,8 @@
+[package]
+name = "imutlet_markdown"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pulldown-cmark = { version = "0.13.6", default-features = false }
