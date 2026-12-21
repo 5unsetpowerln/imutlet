@@ -1,5 +1,5 @@
-//! Turning SVG, and math and Mermaid diagrams drawn as SVG, into images the editor
-//! and the file viewer show. A picture is drawn as a PNG at twice its own size, so that it stays sharp on
+//! Turning SVG, math and Mermaid diagrams drawn as SVG, and the pages of PDF, into
+//! images the editor and the file viewer show. A picture is drawn as a PNG at twice its own size, so that it stays sharp on
 //! screens that scale, and is shown at its own size.
 
 use std::sync::{Arc, OnceLock};
@@ -73,6 +73,40 @@ pub fn mermaid(source: &str, dark: bool) -> Result<Picture, String> {
     svg(output.svg().as_bytes())
 }
 
+/// A PDF, read once, whose pages are drawn one at a time.
+pub struct Pdf {
+    document: hayro::hayro_syntax::Pdf,
+}
+
+impl Pdf {
+    pub fn open(bytes: Vec<u8>) -> Result<Pdf, String> {
+        let document = hayro::hayro_syntax::Pdf::new(Arc::new(bytes)).map_err(|error| format!("not a readable PDF ({error:?})"))?;
+        Ok(Pdf { document })
+    }
+
+    /// The size of each page, in points, turned as the page is shown.
+    pub fn sizes(&self) -> Vec<(f32, f32)> {
+        self.document.pages().iter().map(|page| page.render_dimensions()).collect()
+    }
+
+    /// Draws a page, counted from 0, at its own size.
+    pub fn page(&self, index: usize) -> Result<Picture, String> {
+        let pages = self.document.pages();
+        let page = pages.get(index).ok_or_else(|| format!("there is no page {}", index + 1))?;
+        let (width, height) = page.render_dimensions();
+        if width < 1. || height < 1. {
+            return Err(format!("page {} has no size", index + 1));
+        }
+        let scale = SCALE.min(MAX_SIDE / width.max(height));
+        let white = hayro::vello_cpu::color::palette::css::WHITE;
+        let settings = hayro::PixmapSettings { x_scale: scale, y_scale: scale, bg_color: white };
+        let interpret = hayro::hayro_interpret::InterpreterSettings::default();
+        let pixmap = hayro::render(page, &hayro::RenderCache::new(), &interpret, &hayro::RenderSettings::default(), &settings);
+        let png = pixmap.into_png().map_err(|error| format!("page {} could not be drawn ({error:?})", index + 1))?;
+        Ok(Picture { image: Arc::new(Image::from_bytes(ImageFormat::Png, png)), width, height })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +121,35 @@ mod tests {
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 240);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 80);
         assert!(svg(b"not svg").is_err());
+    }
+
+    #[test]
+    fn draws_the_pages_of_a_pdf() {
+        // A PDF of two pages, 200 by 100 and 100 by 300 points, with offsets counted here.
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 300] >>",
+        ];
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).bytes());
+        }
+        let xref = bytes.len();
+        bytes.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for offset in offsets {
+            bytes.extend(format!("{offset:010} 00000 n \n").bytes());
+        }
+        bytes.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+        let pdf = Pdf::open(bytes).unwrap();
+        assert_eq!(pdf.sizes(), vec![(200., 100.), (100., 300.)]);
+        let page = pdf.page(1).unwrap();
+        assert_eq!((page.width, page.height), (100., 300.));
+        assert!(pdf.page(2).is_err());
+        assert!(Pdf::open(b"not a pdf".to_vec()).is_err());
     }
 
     #[test]

@@ -218,7 +218,19 @@ fn percent_decode(text: &str) -> String {
 
 /// Whether a file is one the app shows in a tab of its own, rather than as text.
 pub(crate) fn viewable(path: &str) -> bool {
-    image_format(path).is_some()
+    image_format(path).is_some() || is_pdf(path)
+}
+
+pub(crate) fn is_pdf(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("pdf"))
+}
+
+/// A page of a PDF, counted from 1, drawn to embed in a note.
+fn pdf_state(path: &str, bytes: Vec<u8>, page: usize) -> ImageState {
+    match crate::render::Pdf::open(bytes).and_then(|pdf| pdf.page(page.saturating_sub(1))) {
+        Ok(picture) => ImageState::Ready { image: picture.image, width: picture.width, height: picture.height },
+        Err(error) => ImageState::Failed(format!("{path}: {error}")),
+    }
 }
 
 fn image_format(path: &str) -> Option<ImageFormat> {

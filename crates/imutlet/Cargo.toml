@@ -10,6 +10,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 futures = "0.3.34"
 gpui.workspace = true
 gpui_platform.workspace = true
+hayro = "0.10.0"
 imagesize = "0.15.0"
 imutlet_highlight = { path = "../highlight" }
 imutlet_markdown = { path = "../markdown" }

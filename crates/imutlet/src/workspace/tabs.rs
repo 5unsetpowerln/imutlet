@@ -34,7 +34,7 @@ pub(super) struct Tab {
     /// and notes.
     pub unresolved_key: Option<(String, u64, usize, u64)>,
     pub note: Option<OpenNote>,
-    /// A file the tab shows instead of a note: an image or an SVG.
+    /// A file the tab shows instead of a note: an image, an SVG or a PDF.
     pub file: Option<FileView>,
     /// The note being read into this tab.
     pub opening: Option<String>,
@@ -48,10 +48,14 @@ pub(super) struct Tab {
     _subscription: Subscription,
 }
 
-/// A file shown in a tab, as a picture.
+/// A file shown in a tab: a picture, or the pages of a PDF.
 pub(super) struct FileView {
     pub path: String,
-    pub state: ImageState,
+    pub pages: Vec<ImageState>,
+    /// The size of each page of a PDF, known before the pages are drawn.
+    pub sizes: Vec<(f32, f32)>,
+    /// Tells this showing of the file from a later one, which draws its pages anew.
+    pub showing: u64,
 }
 
 impl Tab {
@@ -349,18 +353,25 @@ impl Workspace {
     /// Reads an image or an SVG into tab `id`, in place of its note.
     fn load_file(&mut self, id: usize, path: String, cx: &mut Context<Self>) {
         let read = path.clone();
-        self.run(cx, move |fs| fs.read(&read).map(|file| image_state(&read, file.bytes)), move |this, result, cx| {
+        let pdf = super::is_pdf(&path);
+        self.run(cx, move |fs| fs.read(&read).map(|file| file.bytes), move |this, result, cx| {
             let Some(tab) = this.tab_mut(id).filter(|tab| tab.opening.as_deref() == Some(path.as_str())) else {
                 return;
             };
             tab.opening = None;
             match result {
-                Ok(state) => {
+                Ok(bytes) => {
+                    static SHOWINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let showing = SHOWINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tab.note = None;
                     tab.save_task = None;
                     tab.find = None;
                     tab.editor.update(cx, |editor, cx| editor.reset("", false, cx));
-                    tab.file = Some(FileView { path: path.clone(), state });
+                    let pages = if pdf { Vec::new() } else { vec![image_state(&path, bytes.clone())] };
+                    tab.file = Some(FileView { path: path.clone(), pages, sizes: Vec::new(), showing });
+                    if pdf {
+                        this.draw_pdf(id, showing, bytes, cx);
+                    }
                     this.recent.retain(|recent| *recent != path);
                     this.recent.insert(0, path);
                     this.status = None;
@@ -368,6 +379,63 @@ impl Workspace {
                 Err(error) => this.status = Some(format!("Could not open {path}: {error}")),
             }
             cx.notify();
+        })
+        .detach();
+    }
+
+    /// Draws the pages of a PDF shown in a tab in the background, one after another,
+    /// and shows each as it is drawn, until the tab shows something else.
+    fn draw_pdf(&mut self, id: usize, showing: u64, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        enum Drawn {
+            Sizes(Vec<(f32, f32)>),
+            Page(usize, ImageState),
+            Failed(String),
+        }
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+        cx.background_executor()
+            .spawn(async move {
+                let pdf = match crate::render::Pdf::open(bytes) {
+                    Ok(pdf) => pdf,
+                    Err(error) => return drop(sender.unbounded_send(Drawn::Failed(error))),
+                };
+                let sizes = pdf.sizes();
+                let count = sizes.len();
+                if sender.unbounded_send(Drawn::Sizes(sizes)).is_err() {
+                    return;
+                }
+                for index in 0..count {
+                    let state = match pdf.page(index) {
+                        Ok(picture) => ImageState::Ready { image: picture.image, width: picture.width, height: picture.height },
+                        Err(error) => ImageState::Failed(error),
+                    };
+                    if sender.unbounded_send(Drawn::Page(index, state)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(drawn) = receiver.next().await {
+                let shown = this.update(cx, |this, cx| {
+                    let Some(file) = this.tab_mut(id).and_then(|tab| tab.file.as_mut()).filter(|file| file.showing == showing) else {
+                        return false;
+                    };
+                    match drawn {
+                        Drawn::Sizes(sizes) => {
+                            file.pages = vec![ImageState::Loading; sizes.len()];
+                            file.sizes = sizes;
+                        }
+                        Drawn::Page(index, state) => file.pages[index] = state,
+                        Drawn::Failed(error) => file.pages = vec![ImageState::Failed(error)],
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(shown, Ok(true)) {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -489,7 +557,6 @@ impl Workspace {
     /// note of tab `id`: [[name]] for a note, ![[name]] for an image, [[name]] with
     /// its extension for any other file, and the path when the name is not unique.
     fn drop_link(&mut self, id: usize, entry: &DraggedEntry, window: &mut Window, cx: &mut Context<Self>) {
-        const IMAGES: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
         let Some(editor) = self.tab(id).filter(|tab| tab.note.is_some()).map(|tab| tab.editor.clone()) else {
             return;
         };
@@ -503,7 +570,7 @@ impl Workspace {
         let extension = entry.name.rsplit_once('.').map(|(_, extension)| extension.to_lowercase());
         let link = match extension.as_deref() {
             Some("md") => format!("[[{}]]", written.strip_suffix(".md").unwrap_or(written)),
-            Some(extension) if IMAGES.contains(&extension) => format!("![[{written}]]"),
+            Some(_) if super::viewable(written) => format!("![[{written}]]"),
             _ => format!("[[{written}]]"),
         };
         let position = window.mouse_position();
@@ -597,8 +664,16 @@ impl Workspace {
             editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
             return;
         }
-        let path = self.resolve(&dir, &source, wiki);
-        self.run(cx, move |fs| fs.read(&path).map(|file| image_state(&path, file.bytes)), move |this, result, cx| {
+        // "file.pdf#page=2" embeds the second page.
+        let (file, page) = match source.split_once('#') {
+            Some((file, fragment)) if super::is_pdf(file) => (file, fragment.strip_prefix("page=").and_then(|page| page.parse().ok()).unwrap_or(1)),
+            _ => (source.as_str(), 1),
+        };
+        let path = self.resolve(&dir, file, wiki);
+        let read = move |fs: &dyn imutlet_remote::Fs| {
+            fs.read(&path).map(|file| if super::is_pdf(&path) { super::pdf_state(&path, file.bytes, page) } else { image_state(&path, file.bytes) })
+        };
+        self.run(cx, read, move |this, result, cx| {
             if !still(this) {
                 return;
             }
@@ -1036,16 +1111,49 @@ mod tests {
 
 /// A file shown in a tab: the picture at its own size, made smaller to fit.
 fn render_file(file: &FileView) -> AnyElement {
-    let body = match &file.state {
-        ImageState::Ready { image, width, height } => gpui::img(image.clone())
-            .w(px(*width))
-            .h(px(*height))
-            .max_w_full()
-            .max_h_full()
-            .object_fit(gpui::ObjectFit::Contain)
-            .into_any_element(),
+    let page = |state: &ImageState, _: Option<(f32, f32)>| match state {
+        ImageState::Ready { image, width, height } => {
+            gpui::img(image.clone()).w(px(*width)).h(px(*height)).max_w_full().max_h_full().object_fit(gpui::ObjectFit::Contain).into_any_element()
+        }
         ImageState::Failed(reason) => div().text_color(color(theme::ERROR)).child(reason.clone()).into_any_element(),
         _ => div().text_color(color(theme::MUTED)).child("Opening...").into_any_element(),
     };
-    div().id("file-view").size_full().p(px(24.)).flex().items_center().justify_center().child(body).into_any_element()
+    if !super::is_pdf(&file.path) {
+        let body = file.pages.first().map_or_else(|| page(&ImageState::Loading, None), |state| page(state, None));
+        return div().id("file-view").size_full().p(px(24.)).flex().items_center().justify_center().child(body).into_any_element();
+    }
+    // The pages of a PDF, one under another, as wide as the tab lets them be.
+    let pages: Vec<AnyElement> = if file.pages.is_empty() {
+        vec![page(&ImageState::Loading, None)]
+    } else {
+        file.pages
+            .iter()
+            .enumerate()
+            .map(|(index, state)| {
+                // A page is a box of the page's shape, as wide as the tab up to one and a half
+                // times its own width, that the picture fills once it is drawn; an img alone
+                // would take its height from the picture's pixels.
+                let size = match state {
+                    ImageState::Ready { width, height, .. } => Some((*width, *height)),
+                    _ => file.sizes.get(index).copied(),
+                };
+                let Some((width, height)) = size.filter(|(width, height)| *width >= 1. && *height >= 1.) else {
+                    return page(state, None);
+                };
+                let mut sheet = div().relative().w_full().max_w(px(width * 1.5)).bg(color(theme::SURFACE));
+                sheet.style().aspect_ratio = Some(width / height);
+                match state {
+                    ImageState::Ready { image, .. } => sheet.child(gpui::img(image.clone()).absolute().inset_0().size_full()).into_any_element(),
+                    ImageState::Failed(_) => sheet.child(page(state, None)).into_any_element(),
+                    _ => sheet.into_any_element(),
+                }
+            })
+            .collect()
+    };
+    div()
+        .id("file-view")
+        .size_full()
+        .overflow_y_scroll()
+        .child(div().flex().flex_col().items_center().gap(px(16.)).p(px(24.)).children(pages))
+        .into_any_element()
 }
