@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -126,6 +126,24 @@ fn image_state(path: &str, bytes: Vec<u8>) -> ImageState {
         return ImageState::Failed(format!("{path} has no pixels"));
     }
     ImageState::Ready { image: Arc::new(Image::from_bytes(format, bytes)), width, height }
+}
+
+/// The time now as YYYYMMDDHHMMSS, which names pasted images
+/// (in UTC, not local time).
+fn timestamp() -> String {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs()) as i64;
+    let (days, time) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // The civil date of a day count, after Howard Hinnant's days_from_civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}{:02}{:02}{:02}", time / 3600, time % 3600 / 60, time % 60)
 }
 
 /// Every file of the vault, by walking its folders (hidden ones left out).
@@ -409,7 +427,7 @@ impl Workspace {
         }
     }
 
-    fn on_editor_event(&mut self, event: &EditorEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_editor_event(&mut self, event: &EditorEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             EditorEvent::Changed => {
                 self.schedule_save(cx);
@@ -417,8 +435,41 @@ impl Workspace {
             }
             EditorEvent::OpenLink { target, wiki } => self.open_link(target, *wiki, cx),
             EditorEvent::NeedImage { source, wiki } => self.load_image(source.clone(), *wiki, cx),
-            EditorEvent::PasteImage(_) => {}
+            EditorEvent::PasteImage(image) => self.paste_image(image, window, cx),
         }
+    }
+
+    /// Stores a pasted image next to the open note and embeds it where the cursor is.
+    fn paste_image(&mut self, image: &Image, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.note.as_ref() else {
+            self.status = Some("Open a note to paste an image into.".into());
+            cx.notify();
+            return;
+        };
+        let dir = parent(&note.path).to_string();
+        let (stamp, extension) = (timestamp(), image.format().extension());
+        let mut name = format!("Pasted image {stamp}.{extension}");
+        let mut number = 1;
+        while self.index.contains_key(&name) {
+            name = format!("Pasted image {stamp} {number}.{extension}");
+            number += 1;
+        }
+        let path = join(&dir, &name);
+        let bytes = image.bytes().to_vec();
+        let state = image_state(&name, bytes.clone());
+        self.index_file(path.clone());
+        self.editor.update(cx, |editor, cx| {
+            editor.set_image(&name, state, cx);
+            editor.insert(&format!("![[{name}]]"), window, cx);
+        });
+        let write = path.clone();
+        self.run(cx, move |fs| fs.write(&write, &bytes, None), move |this, result, cx| {
+            if let Err(error) = result {
+                this.status = Some(format!("Could not save the pasted image {path}: {error}"));
+                cx.notify();
+            }
+        })
+        .detach();
     }
 
     fn load_image(&mut self, source: String, wiki: bool, cx: &mut Context<Self>) {
