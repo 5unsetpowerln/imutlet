@@ -21,6 +21,7 @@ pub(super) enum Panel {
     Links,
     Outline,
     Tags,
+    Graph,
 }
 
 /// The backlinks of a note, kept until the notes change.
@@ -275,6 +276,10 @@ impl Workspace {
             (Panel::Backlinks, Some((_, path, _))) => self.render_backlinks(&path, cx),
             (Panel::Links, Some((_, path, text))) => self.render_outgoing(&path, &text, cx),
             (Panel::Outline, Some((id, _, text))) => self.render_outline(id, &text, cx),
+            (Panel::Graph, Some(_)) => {
+                self.update_local_graph(cx);
+                vec![div().h(px(420.)).child(self.render_graph_canvas(true, cx)).into_any_element()]
+            }
         };
         let button = |id: &'static str, label: &'static str, panel: Panel, cx: &mut Context<Self>| {
             let active = self.panel == panel;
@@ -314,7 +319,8 @@ impl Workspace {
                     .child(button("panel-backlinks", "Backlinks", Panel::Backlinks, cx))
                     .child(button("panel-links", "Links", Panel::Links, cx))
                     .child(button("panel-outline", "Outline", Panel::Outline, cx))
-                    .child(button("panel-tags", "Tags", Panel::Tags, cx)),
+                    .child(button("panel-tags", "Tags", Panel::Tags, cx))
+                    .child(button("panel-graph", "Graph", Panel::Graph, cx)),
             )
             .child(div().id("panel-body").flex_1().overflow_y_scroll().pb(px(20.)).children(rows))
     }

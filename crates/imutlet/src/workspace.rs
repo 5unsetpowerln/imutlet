@@ -27,6 +27,7 @@ mod cache;
 mod daily;
 mod files;
 mod find;
+mod graph;
 mod links;
 mod panels;
 mod picker;
@@ -73,7 +74,9 @@ actions!(
         ShowBookmarks,
         ToggleReadingView,
         OpenSettings,
-        OpenVault
+        OpenVault,
+        OpenGraph,
+        ShowLocalGraph
     ]
 );
 
@@ -102,6 +105,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("e"), ToggleReadingView, None),
         KeyBinding::new(primary!(","), OpenSettings, None),
         KeyBinding::new(primary!("shift-o"), OpenVault, None),
+        KeyBinding::new(primary!("g"), OpenGraph, None),
         KeyBinding::new(primary!("h"), ReplaceInNote, None),
         KeyBinding::new(primary!("w"), CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -331,6 +335,9 @@ pub struct Workspace {
     app_settings: crate::settings::AppSettings,
     /// This vault, as the recent vaults list it.
     vault: crate::settings::RecentVault,
+    /// The whole vault's graph, when open, and the open note's.
+    graph: Option<graph::GraphView>,
+    local_graph: Option<graph::GraphView>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -406,6 +413,8 @@ impl Workspace {
             vault_settings: daily::VaultSettings::default(),
             app_settings: crate::settings::AppSettings::load(),
             vault,
+            graph: None,
+            local_graph: None,
             _tasks: vec![connected],
             _subscriptions: vec![search_subscription],
         };
@@ -737,6 +746,12 @@ fn header_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(graph) = self.graph.as_mut().filter(|graph| graph.needs_focus) {
+            graph.needs_focus = false;
+            if let Some(focus) = graph.focus_handle.clone() {
+                cx.defer_in(window, move |_, window, cx| window.focus(&focus, cx));
+            }
+        }
         if self.refocus && self.overlay.is_none() {
             self.refocus = false;
             let focus = match self.active_tab().filter(|tab| tab.note.is_some()) {
@@ -802,6 +817,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleReadingView, _, cx| this.toggle_reading(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &OpenVault, window, cx| this.open_vaults(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenGraph, _, cx| this.open_graph(cx)))
+            .on_action(cx.listener(|this, _: &ShowLocalGraph, _, cx| this.show_panel(Panel::Graph, cx)))
             .on_action(cx.listener(|this, _: &ShowBookmarks, _, cx| {
                 this.sidebar_mode = SidebarMode::Bookmarks;
                 cx.notify();
@@ -818,6 +835,7 @@ impl Render for Workspace {
                     .child(self.render_status_bar(cx)),
             )
             .when(self.right_sidebar, |this| this.child(self.render_panels(cx)))
+            .children(self.render_graph(cx))
             .children(self.render_overlay(cx))
     }
 }
