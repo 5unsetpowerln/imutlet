@@ -208,6 +208,19 @@ pub(super) struct Hit {
     pub link: Option<(String, bool)>,
 }
 
+/// What stands for inline math drawn as a picture: narrow no-break spaces, as many
+/// as make it as wide as the picture.
+const MATH_SPACE: char = '\u{202f}';
+const MATH_SPACES_MAX: usize = 400;
+static MATH_SPACES: std::sync::LazyLock<&'static str> =
+    std::sync::LazyLock::new(|| Box::leak(MATH_SPACE.to_string().repeat(MATH_SPACES_MAX).into_boxed_str()));
+
+/// What a picture is drawn from.
+enum Job {
+    Mermaid(String),
+    Math { tex: String, display: bool, size: f32 },
+}
+
 impl Editor {
     fn row_key(&self, row: usize, active: bool, width: Pixels) -> u64 {
         let info = &self.analysis.lines[row];
@@ -223,7 +236,49 @@ impl Editor {
             Some(ImageState::Failed(reason)) => (2u8, reason).hash(&mut hasher),
             _ => {}
         }
+        for (_, _, width, height) in self.inline_pictures(row) {
+            (width.to_bits(), height.to_bits()).hash(&mut hasher);
+        }
         hasher.finish()
+    }
+
+    /// The inline math of a row, by its range in the row and its TeX.
+    fn inline_maths(&self, row: usize) -> Vec<(Range<usize>, String)> {
+        let info = &self.analysis.lines[row];
+        if info.drawing.is_some() {
+            return Vec::new();
+        }
+        let line = self.document.buffer().line(row);
+        info.spans
+            .iter()
+            .filter(|(_, style)| *style == Style::MATH)
+            .filter_map(|(range, _)| {
+                let text = line.get(range.clone())?;
+                let tex = text
+                    .strip_prefix("$$")
+                    .and_then(|text| text.strip_suffix("$$"))
+                    .or_else(|| text.strip_prefix('$').and_then(|text| text.strip_suffix('$')))?;
+                (!tex.trim().is_empty()).then(|| (range.clone(), tex.trim().to_string()))
+            })
+            .collect()
+    }
+
+    fn inline_key(&self, tex: &str, size: f32) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        ("inline", tex, size.to_bits(), theme::is_light(), theme::text_scale().to_bits()).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The inline math of a row that has its picture: range, picture and size.
+    fn inline_pictures(&self, row: usize) -> Vec<(Range<usize>, Arc<Image>, f32, f32)> {
+        let size = f32::from(row_style(&self.analysis.lines[row], false).font_size);
+        self.inline_maths(row)
+            .into_iter()
+            .filter_map(|(range, tex)| match self.drawings.get(&self.inline_key(&tex, size)) {
+                Some(ImageState::Ready { image, width, height }) => Some((range, image.clone(), *width, *height)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn drawing_key(&self, drawing: &Drawing) -> u64 {
@@ -241,23 +296,39 @@ impl Editor {
     /// Draws, in the background, the drawings of the note that have no picture yet,
     /// and forgets the pictures of drawings it no longer has.
     fn request_drawings(&mut self, cx: &mut Context<Self>) {
-        let keys: Vec<(u64, DrawingKind, String)> =
-            self.analysis.drawings.iter().map(|drawing| (self.drawing_key(drawing), drawing.kind, drawing.source.clone())).collect();
-        self.drawings.retain(|key, _| keys.iter().any(|(wanted, ..)| wanted == key));
         let size = f32::from(row_style(&LineInfo::default(), false).font_size) * 1.15;
+        let mut keys: Vec<(u64, Job)> = self
+            .analysis
+            .drawings
+            .iter()
+            .map(|drawing| {
+                let job = match drawing.kind {
+                    DrawingKind::Mermaid => Job::Mermaid(drawing.source.clone()),
+                    DrawingKind::Math => Job::Math { tex: drawing.source.clone(), display: true, size },
+                };
+                (self.drawing_key(drawing), job)
+            })
+            .collect();
+        for row in 0..self.analysis.lines.len() {
+            let size = f32::from(row_style(&self.analysis.lines[row], false).font_size);
+            for (_, tex) in self.inline_maths(row) {
+                keys.push((self.inline_key(&tex, size), Job::Math { tex, display: false, size }));
+            }
+        }
+        self.drawings.retain(|key, _| keys.iter().any(|(wanted, _)| wanted == key));
         let light = theme::is_light();
         let text: gpui::Rgba = color(theme::TEXT).into();
         let colour = format!("#{:02x}{:02x}{:02x}", (text.r * 255.).round() as u8, (text.g * 255.).round() as u8, (text.b * 255.).round() as u8);
-        for (key, kind, source) in keys {
+        for (key, job) in keys {
             if self.drawings.contains_key(&key) {
                 continue;
             }
             self.drawings.insert(key, ImageState::Loading);
             let colour = colour.clone();
             let drawn = cx.background_executor().spawn(async move {
-                let picture = match kind {
-                    DrawingKind::Mermaid => crate::render::mermaid(&source, !light),
-                    DrawingKind::Math => crate::render::math(&source, true, size, &colour),
+                let picture = match job {
+                    Job::Mermaid(source) => crate::render::mermaid(&source, !light),
+                    Job::Math { tex, display, size } => crate::render::math(&tex, display, size, &colour),
                 };
                 match picture {
                     Ok(picture) => ImageState::Ready { image: picture.image, width: picture.width, height: picture.height },
@@ -432,10 +503,30 @@ impl Editor {
         let pictured = drawing.filter(|state| matches!(state, ImageState::Ready { .. }));
         let plain = LineInfo::default();
         let shown = if pictured.is_some() { &plain } else { info };
-        let style = row_style(shown, active && pictured.is_none());
+        let mut style = row_style(shown, active && pictured.is_none());
+        // Inline math drawn as pictures stands in the line as spaces as wide as each
+        // picture, and a tall one makes room above and below the line.
+        let inline = if active || pictured.is_some() { Vec::new() } else { self.inline_pictures(row) };
+        let mut spaced = None;
+        let mut space = 1.;
+        if !inline.is_empty() {
+            let font = if style.bold { text_font().bold() } else { text_font() };
+            let run = TextRun { len: MATH_SPACE.len_utf8(), font, color: color(theme::TEXT), background_color: None, underline: None, strikethrough: None };
+            space = f32::from(window.text_system().shape_line(MATH_SPACE.to_string().into(), style.font_size, &[run], None).width()).max(1.);
+            let mut copy = info.clone();
+            let mut extra: f32 = 0.;
+            for (range, _, width, height) in &inline {
+                let count = ((width / space).ceil() as usize).clamp(1, MATH_SPACES_MAX);
+                copy.replacements.push((range.clone(), &MATH_SPACES[..count * MATH_SPACE.len_utf8()]));
+                extra = extra.max((height - f32::from(style.line_height)) / 2.);
+            }
+            style.pad_top += px(extra);
+            style.pad_bottom += px(extra);
+            spaced = Some(copy);
+        }
         let display = match pictured {
             Some(_) => display_line("", &plain, false),
-            None => display_line(self.document.buffer().line(row), info, active),
+            None => display_line(self.document.buffer().line(row), spaced.as_ref().unwrap_or(info), active),
         };
         let runs = self.runs(row, &display, &style, active);
         let wrap_width = (text_width - style.indent - if style.code_background { px(CODE_INSET) } else { px(0.) }).max(px(40.));
@@ -487,6 +578,17 @@ impl Editor {
             if line.table.is_some() {
                 line.bottom = text_origin.y + style.line_height + style.pad_bottom;
                 return line;
+            }
+        }
+        for (range, image, width, height) in inline {
+            let index = line.display.display_offset(range.start);
+            if let Some(position) = line.wrapped.position_for_index(index, line.style.line_height) {
+                let room = ((width / space).ceil()).max(1.) * space;
+                let origin = point(
+                    text_origin.x + position.x + px((room - width) / 2.),
+                    text_origin.y + position.y + (line.style.line_height - px(height)) / 2.,
+                );
+                line.images.push((Bounds::new(origin, size(px(width), px(height))), image));
             }
         }
         let column = f32::from(text_width - style.indent);
