@@ -13,11 +13,25 @@ pub struct AppSettings {
     pub light: bool,
     /// The size of a note's body text, in pixels.
     pub font_size: f32,
+    /// Vaults opened lately, the latest first.
+    pub recent_vaults: Vec<RecentVault>,
 }
+
+/// A vault as it can be opened again: a folder's absolute path or an ssh:// URL,
+/// with the arguments ssh was given for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentVault {
+    pub target: String,
+    pub ssh_args: Vec<String>,
+}
+
+/// How many recent vaults are kept.
+const RECENT_VAULTS: usize = 20;
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { light: false, font_size: DEFAULT_FONT_SIZE }
+        AppSettings { light: false, font_size: DEFAULT_FONT_SIZE, recent_vaults: Vec::new() }
     }
 }
 
@@ -55,6 +69,13 @@ impl AppSettings {
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
         std::fs::write(&path, bytes).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Puts a vault first among the recent ones.
+    pub fn remember_vault(&mut self, vault: RecentVault) {
+        self.recent_vaults.retain(|known| known.target != vault.target);
+        self.recent_vaults.insert(0, vault);
+        self.recent_vaults.truncate(RECENT_VAULTS);
     }
 
     /// Makes the theme follow these settings.

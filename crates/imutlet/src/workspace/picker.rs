@@ -11,7 +11,7 @@ use gpui::{
 use super::files::{FileAction, Overlay, file_name};
 use super::tabs::OpenIn;
 use super::{
-    BookmarkNote, CloseTab, DeleteNote, OpenSettings, ShowBookmarks, ToggleReadingView, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
+    BookmarkNote, CloseTab, DeleteNote, OpenSettings, OpenVault, ShowBookmarks, ToggleReadingView, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
     Save, SplitRight, Workspace, join,
 };
 use crate::editor::{Redo, ToggleBold, ToggleItalic, Undo};
@@ -34,6 +34,8 @@ pub(super) enum PickerTarget {
     Commands(Vec<Box<dyn Action>>),
     /// Vault paths of templates to insert.
     Templates(Vec<String>),
+    /// Vaults to open in a new window.
+    Vaults(Vec<crate::settings::RecentVault>),
 }
 
 pub(super) struct Picker {
@@ -69,6 +71,7 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Bookmark this note", Box::new(BookmarkNote)),
         ("Toggle reading view", Box::new(ToggleReadingView)),
         ("Open settings", Box::new(OpenSettings)),
+        ("Open another vault", Box::new(OpenVault)),
         ("Show bookmarks", Box::new(ShowBookmarks)),
         ("Find in note", Box::new(FindInNote)),
         ("Replace in note", Box::new(ReplaceInNote)),
@@ -117,6 +120,20 @@ impl Workspace {
             })
             .collect();
         self.open_picker("Find or create a note...", items, PickerTarget::Notes(notes), window, cx);
+    }
+
+    /// Lists recent vaults to open one, or a typed folder or ssh:// URL, in a new window.
+    pub(super) fn open_vaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vaults = crate::settings::AppSettings::load().recent_vaults;
+        let items = vaults
+            .iter()
+            .map(|vault| {
+                let name = vault.target.trim_end_matches('/').rsplit(['/', '\\']).next().unwrap_or(&vault.target);
+                let current = if vault.target == self.vault.target { "this window" } else { "" };
+                PickerItem { label: name.to_string(), detail: vault.target.clone(), hint: current.to_string() }
+            })
+            .collect();
+        self.open_picker("Open a vault: pick one, or type a folder or ssh:// URL...", items, PickerTarget::Vaults(vaults), window, cx);
     }
 
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -208,6 +225,17 @@ impl Workspace {
                     self.insert_template(&templates[index], window, cx);
                 }
             }
+            PickerTarget::Vaults(vaults) => {
+                let vault = match selected {
+                    Some(index) if !shift => vaults[index].clone(),
+                    _ if !query.is_empty() => crate::settings::RecentVault { target: query, ssh_args: Vec::new() },
+                    _ => return,
+                };
+                match crate::parse_target(&vault.target, vault.ssh_args) {
+                    Ok((location, initial)) => crate::open_vault(location, initial, cx),
+                    Err(error) => self.status = Some(error),
+                }
+            }
         }
     }
 
@@ -283,6 +311,9 @@ impl Workspace {
             }
             (PickerTarget::Commands(_), _) => "Enter to run, Esc to close".to_string(),
             (PickerTarget::Templates(_), _) => "Enter to insert at the cursor, Esc to close".to_string(),
+            (PickerTarget::Vaults(_), _) => {
+                "Enter to open in a new window; type a folder or ssh://host/folder and Shift+Enter to open it".to_string()
+            }
         };
         deferred(
             div()

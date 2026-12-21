@@ -60,19 +60,38 @@ fn parse_args() -> Result<Args, String> {
     }
     let fork = fork.then_some(forwarded);
     let target = target.unwrap_or_else(|| ".".to_string());
+    let (location, initial) = parse_target(&target, ssh_args)?;
+    Ok(Args { location, initial, fork })
+}
+
+/// Where a typed location points: a folder, a note in a folder (to open first), or
+/// an ssh:// URL of a folder on another machine.
+pub fn parse_target(target: &str, ssh_args: Vec<String>) -> Result<(Location, Option<String>), String> {
     if target.starts_with("ssh://") {
-        let parsed = SshTarget::parse(&target).ok_or_else(|| format!("not an ssh URL: {target}"))?;
+        let parsed = SshTarget::parse(target).ok_or_else(|| format!("not an ssh URL: {target}"))?;
         let options = SshOptions { extra_args: ssh_args, ..Default::default() };
-        return Ok(Args { location: Location::Ssh(parsed, options), initial: None, fork });
+        return Ok((Location::Ssh(parsed, options), None));
     }
-    let path = PathBuf::from(&target);
+    let path = PathBuf::from(target);
     if path.is_file() {
         let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-        Ok(Args { location: Location::Local(dir.to_path_buf()), initial: name, fork })
+        Ok((Location::Local(dir.to_path_buf()), name))
+    } else if path.is_dir() || target == "." {
+        Ok((Location::Local(path), None))
     } else {
-        Ok(Args { location: Location::Local(path), initial: None, fork })
+        Err(format!("{target} is not a folder"))
     }
+}
+
+/// Opens a window on a vault.
+pub fn open_vault(location: Location, initial: Option<String>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+    cx.open_window(
+        WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+        move |window, cx| cx.new(|cx| Workspace::new(location, initial, window, cx)),
+    )
+    .detach_and_log_err(cx);
 }
 
 fn main() {
@@ -101,12 +120,7 @@ fn main() {
         workspace::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(primary!("q"), Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
-        cx.open_window(
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-            move |window, cx| cx.new(|cx| Workspace::new(location, initial, window, cx)),
-        )
-        .detach_and_log_err(cx);
+        open_vault(location, initial, cx);
         cx.activate(true);
     });
 }

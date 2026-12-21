@@ -72,7 +72,8 @@ actions!(
         BookmarkNote,
         ShowBookmarks,
         ToggleReadingView,
-        OpenSettings
+        OpenSettings,
+        OpenVault
     ]
 );
 
@@ -100,6 +101,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("f"), FindInNote, None),
         KeyBinding::new(primary!("e"), ToggleReadingView, None),
         KeyBinding::new(primary!(","), OpenSettings, None),
+        KeyBinding::new(primary!("shift-o"), OpenVault, None),
         KeyBinding::new(primary!("h"), ReplaceInNote, None),
         KeyBinding::new(primary!("w"), CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -122,6 +124,25 @@ impl Location {
         match self {
             Location::Local(path) => path.display().to_string(),
             Location::Ssh(target, _) => target.label(),
+        }
+    }
+
+    /// The location as it can be typed to open it again.
+    pub fn recent(&self) -> crate::settings::RecentVault {
+        match self {
+            Location::Local(path) => crate::settings::RecentVault {
+                target: std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()).display().to_string(),
+                ssh_args: Vec::new(),
+            },
+            Location::Ssh(target, options) => {
+                let user = target.user.as_ref().map(|user| format!("{user}@")).unwrap_or_default();
+                let port = target.port.map(|port| format!(":{port}")).unwrap_or_default();
+                let path = if target.path.starts_with('/') { target.path.clone() } else { format!("/{}", target.path) };
+                crate::settings::RecentVault {
+                    target: format!("ssh://{user}{}{port}{path}", target.host),
+                    ssh_args: options.extra_args.clone(),
+                }
+            }
         }
     }
 
@@ -308,12 +329,15 @@ pub struct Workspace {
     backlinks: Option<std::rc::Rc<Backlinks>>,
     vault_settings: daily::VaultSettings,
     app_settings: crate::settings::AppSettings,
+    /// This vault, as the recent vaults list it.
+    vault: crate::settings::RecentVault,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(location: Location, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let vault = location.recent();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let search_input = cx.new(|cx| TextInput::new("Search the vault...", cx));
@@ -381,6 +405,7 @@ impl Workspace {
             backlinks: None,
             vault_settings: daily::VaultSettings::default(),
             app_settings: crate::settings::AppSettings::load(),
+            vault,
             _tasks: vec![connected],
             _subscriptions: vec![search_subscription],
         };
@@ -405,6 +430,12 @@ impl Workspace {
         };
         self.label = fs.location();
         self.fs = Some(fs);
+        // Another window may have changed the settings since this one read them.
+        self.app_settings = crate::settings::AppSettings::load();
+        self.app_settings.remember_vault(self.vault.clone());
+        if let Err(error) = self.app_settings.save() {
+            self.status = Some(format!("Settings were not saved: {error}"));
+        }
         self.status = watching.map(|error| format!("Changes made elsewhere will not show: {error}"));
         self.expanded.insert(String::new());
         self.load_vault_settings(cx);
@@ -770,6 +801,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &BookmarkNote, _, cx| this.bookmark_active_note(cx)))
             .on_action(cx.listener(|this, _: &ToggleReadingView, _, cx| this.toggle_reading(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenVault, window, cx| this.open_vaults(window, cx)))
             .on_action(cx.listener(|this, _: &ShowBookmarks, _, cx| {
                 this.sidebar_mode = SidebarMode::Bookmarks;
                 cx.notify();
