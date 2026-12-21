@@ -12,7 +12,7 @@ use imutlet_markdown::{headings, links};
 use super::links::with_extension;
 use super::search::{LineMatch, line_match, search};
 use super::tabs::OpenIn;
-use super::{SidebarMode, Workspace, parent, resolve_in};
+use super::{SidebarMode, Workspace, parent};
 use crate::theme::{self, color, color_alpha};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,7 +49,7 @@ fn backlinks_of(workspace: &Workspace, target: &str) -> Backlinks {
         let mut lines: Vec<LineMatch> = Vec::new();
         let mut line_ranges: Vec<(Range<usize>, Vec<Range<usize>>)> = Vec::new();
         for span in note.links.iter() {
-            if resolve_in(&workspace.index, parent(path), &with_extension(&span.target), span.wiki) != target {
+            if workspace.resolve(parent(path), &with_extension(&span.target), span.wiki) != target {
                 continue;
             }
             let start = text[..span.range.start].rfind('\n').map_or(0, |found| found + 1);
@@ -170,7 +170,7 @@ impl Workspace {
     fn render_outgoing(&self, path: &str, text: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut targets: Vec<String> = Vec::new();
         for span in links(text) {
-            let target = resolve_in(&self.index, parent(path), &with_extension(&span.target), span.wiki);
+            let target = self.resolve(parent(path), &with_extension(&span.target), span.wiki);
             if !targets.contains(&target) {
                 targets.push(target);
             }

@@ -13,7 +13,7 @@ use gpui::{
 
 use super::links::with_extension;
 use super::tabs::OpenIn;
-use super::{Workspace, parent, resolve_in};
+use super::{Workspace, parent};
 use crate::theme::{self, color, text_font};
 use crate::ui::text_input::Cancel;
 
@@ -183,7 +183,7 @@ impl Workspace {
                 continue;
             };
             for span in note.links.iter() {
-                let target = resolve_in(&self.index, parent(path), &with_extension(&span.target), span.wiki);
+                let target = self.resolve(parent(path), &with_extension(&span.target), span.wiki);
                 if let Some(&to) = index.get(target.as_str())
                     && to != from
                 {

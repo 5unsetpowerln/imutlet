@@ -8,7 +8,7 @@ use gpui::Context;
 use imutlet_markdown::headings;
 
 use super::links::with_extension;
-use super::{Workspace, parent, resolve_in};
+use super::{Workspace, parent};
 use crate::editor::{Suggestion, Suggestions};
 use crate::ui::fuzzy::fuzzy_match;
 
@@ -97,6 +97,16 @@ impl Workspace {
                         let written = if unique { label.clone() } else { path.strip_suffix(".md").unwrap_or(path).to_string() };
                         candidates.push((label, parent(path).to_string(), format!("{written}{close}")));
                     }
+                    // A note's aliases, written as the link's text.
+                    for (path, note) in &self.cache.notes {
+                        let name = path.rsplit('/').next().unwrap_or(path);
+                        let unique = self.index.get(name).is_none_or(|paths| paths.len() == 1);
+                        let written = if unique { name } else { path.as_str() };
+                        let written = written.strip_suffix(".md").unwrap_or(written);
+                        for alias in note.aliases.iter() {
+                            candidates.push((alias.clone(), format!("alias of {written}"), format!("{written}|{alias}{close}")));
+                        }
+                    }
                     if query.is_empty() {
                         candidates.truncate(LIMIT);
                     }
@@ -106,7 +116,7 @@ impl Workspace {
                     let path = if note.is_empty() {
                         here.clone()
                     } else {
-                        resolve_in(&self.index, parent(&here), &with_extension(&note), true)
+                        self.resolve(parent(&here), &with_extension(&note), true)
                     };
                     let source = if path == here {
                         Some(text.clone())

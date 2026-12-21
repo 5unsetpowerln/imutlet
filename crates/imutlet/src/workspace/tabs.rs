@@ -9,7 +9,7 @@ use gpui::{
 use imutlet_remote::Error;
 
 use super::links::with_extension;
-use super::{AUTOSAVE_DELAY, PRIMARY, Workspace, conflict_message, image_state, join, normalize, parent, resolve_in, timestamp};
+use super::{AUTOSAVE_DELAY, PRIMARY, Workspace, conflict_message, image_state, join, normalize, parent, timestamp};
 use crate::editor::{Editor, EditorEvent, ImageState};
 use crate::theme::{self, color};
 
@@ -439,7 +439,7 @@ impl Workspace {
             let text = if file.is_empty() {
                 Some(editor.read(cx).text().to_string())
             } else {
-                let path = resolve_in(&self.index, &self.note_dir(id), &with_extension(file), wiki);
+                let path = self.resolve(&self.note_dir(id), &with_extension(file), wiki);
                 self.cache.notes.get(&path).map(|cached| cached.text.to_string())
             };
             let state = match text {
@@ -456,7 +456,7 @@ impl Workspace {
             editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
             return;
         }
-        let path = resolve_in(&self.index, &self.note_dir(id), &source, wiki);
+        let path = self.resolve(&self.note_dir(id), &source, wiki);
         self.run(cx, move |fs| fs.read(&path).map(|file| image_state(&path, file.bytes)), move |this, result, cx| {
             // The tab shows another note now: the source may mean another file there.
             if this.tab(id).and_then(Tab::path).map(str::to_string) != note {
@@ -493,7 +493,7 @@ impl Workspace {
         } else {
             format!("{target}.md")
         };
-        let path = resolve_in(&self.index, &self.note_dir(id), &name, wiki);
+        let path = self.resolve(&self.note_dir(id), &name, wiki);
         if let Some(pane) = self.panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == id)) {
             self.pane = pane;
             self.panes[pane].active = self.panes[pane].tabs.iter().position(|tab| tab.id == id).unwrap_or(0);

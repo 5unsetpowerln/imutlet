@@ -262,6 +262,26 @@ fn resolve_in(index: &HashMap<String, Vec<String>>, here: &str, target: &str, wi
     }
 }
 
+impl Workspace {
+    /// Where a link in a note of folder `here` points, as `resolve_in` finds it, or
+    /// for a wiki target that names no file, the note that goes by it as an alias.
+    pub(super) fn resolve(&self, here: &str, target: &str, wiki: bool) -> String {
+        let path = resolve_in(&self.index, here, target, wiki);
+        if wiki && !self.is_file(&path) {
+            let alias = target.strip_suffix(".md").unwrap_or(target);
+            if let Some(found) = self.cache.by_alias(alias) {
+                return found.to_string();
+            }
+        }
+        path
+    }
+
+    pub(super) fn is_file(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        self.index.get(name).is_some_and(|paths| paths.iter().any(|known| known == path))
+    }
+}
+
 /// Every file of the vault, by walking its folders (hidden ones left out).
 fn walk(fs: &dyn Fs) -> Vec<String> {
     const LIMIT: usize = 200_000;
