@@ -518,17 +518,7 @@ impl Analyzer<'_> {
         }
         for (index, _) in text.match_indices('#') {
             let absolute = range.start + index;
-            let preceded_by_space = self.text[..absolute].chars().next_back().is_none_or(char::is_whitespace);
-            if !preceded_by_space {
-                continue;
-            }
-            let length: usize = text[index + 1..]
-                .chars()
-                .take_while(|&c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
-                .map(char::len_utf8)
-                .sum();
-            let name = &text[index + 1..index + 1 + length];
-            if length > 0 && !name.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(length) = crate::meta::tag_length(self.text, absolute) {
                 self.span(absolute..absolute + 1 + length, Style::TAG);
             }
         }

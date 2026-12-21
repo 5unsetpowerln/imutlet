@@ -7,11 +7,13 @@ mod analysis;
 mod display;
 mod links;
 mod list;
+mod meta;
 
 pub use analysis::{Analysis, CodeBlock, ImageRef, LineInfo, LineKind, LinkRef, Style, TaskRef, analyze};
 pub use display::{DisplayLine, display_line};
 pub use links::{LinkSpan, links};
 pub use list::{ListContinuation, continue_line};
+pub use meta::{Heading, headings, tag_length, tags};
 
 /// The glyph shown instead of a bullet list marker.
 pub const BULLET: &str = "\u{2022}";
