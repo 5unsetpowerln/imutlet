@@ -8,7 +8,7 @@ use gpui::{
 };
 use imutlet_remote::Error;
 
-use super::{AUTOSAVE_DELAY, PRIMARY, Workspace, conflict_message, image_state, join, parent, resolve_in, timestamp};
+use super::{AUTOSAVE_DELAY, PRIMARY, Workspace, conflict_message, image_state, join, normalize, parent, resolve_in, timestamp};
 use crate::editor::{Editor, EditorEvent, ImageState};
 use crate::theme::{self, color};
 
@@ -32,8 +32,8 @@ pub(super) struct Tab {
     pub back: Vec<String>,
     pub forward: Vec<String>,
     pub save_task: Option<Task<()>>,
-    /// Text to select once the note being read is shown, as a search hit.
-    pub reveal: Option<std::ops::Range<usize>>,
+    /// Where to put the cursor once the note being read is shown.
+    pub reveal: Option<Reveal>,
     /// The find bar over the note, when open.
     pub find: Option<super::find::FindBar>,
     _subscription: Subscription,
@@ -62,6 +62,20 @@ impl Tab {
 pub(super) struct Pane {
     pub tabs: Vec<Tab>,
     pub active: usize,
+}
+
+/// Where a tab puts the cursor once the note it reads is shown.
+pub(super) enum Reveal {
+    /// A range to select, as a search hit.
+    Range(std::ops::Range<usize>),
+    /// A heading to go to, as a link to `Note#Heading` asks.
+    Heading(String),
+}
+
+/// Where a note's heading of a name starts, case ignored, as links name headings.
+pub(super) fn heading_offset(text: &str, wanted: &str) -> Option<usize> {
+    let wanted = wanted.trim().to_lowercase();
+    imutlet_markdown::headings(text).into_iter().find(|heading| heading.text.to_lowercase() == wanted).map(|heading| heading.offset)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,7 +188,7 @@ impl Workspace {
             _ => self.add_tab(window, cx),
         };
         if let Some(tab) = self.tab_mut(id) {
-            tab.reveal = range;
+            tab.reveal = range.map(Reveal::Range);
         }
         self.load(id, path, true, cx);
     }
@@ -213,7 +227,12 @@ impl Workspace {
                     let reveal = tab.reveal.take();
                     let version = tab.editor.update(cx, |editor, cx| {
                         editor.reset(&text, false, cx);
-                        if let Some(range) = reveal {
+                        let range = match reveal {
+                            Some(Reveal::Range(range)) => Some(range),
+                            Some(Reveal::Heading(heading)) => heading_offset(&text, &heading).map(|offset| offset..offset),
+                            None => None,
+                        };
+                        if let Some(range) = range {
                             editor.select_range(range, cx);
                         }
                         editor.version()
@@ -410,8 +429,19 @@ impl Workspace {
             cx.open_url(target);
             return;
         }
-        let target = target.split('#').next().unwrap_or_default();
+        // "Note#Heading", or "Note#Heading#Subheading": the last heading is the one meant.
+        let (target, heading) = match target.split_once('#') {
+            Some((file, headings)) => (file, headings.rsplit('#').next().filter(|heading| !heading.is_empty())),
+            None => (target, None),
+        };
         if target.is_empty() {
+            let Some(heading) = heading else {
+                return;
+            };
+            if let Some(editor) = self.tab(id).map(|tab| tab.editor.clone()) {
+                let offset = heading_offset(editor.read(cx).text(), heading);
+                editor.update(cx, |editor, cx| offset.map(|offset| editor.select_range(offset..offset, cx)));
+            }
             return;
         }
         let name = if target.rsplit('/').next().is_some_and(|name| name.contains('.')) {
@@ -422,6 +452,19 @@ impl Workspace {
         let path = resolve_in(&self.index, &self.note_dir(id), &name, wiki);
         if let Some(pane) = self.panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == id)) {
             self.pane = pane;
+            self.panes[pane].active = self.panes[pane].tabs.iter().position(|tab| tab.id == id).unwrap_or(0);
+        }
+        let file_name = path.rsplit('/').next().unwrap_or(&path);
+        let exists = self.index.get(file_name).is_some_and(|paths| paths.contains(&path));
+        if !exists && path.ends_with(".md") {
+            // A link to a note that does not exist creates it: a
+            // wikilink by name in the vault's root, any other at the path it names.
+            let new_path = if wiki { normalize(&name) } else { path };
+            self.create_note(new_path, cx);
+            return;
+        }
+        if let Some(tab) = self.tab_mut(id) {
+            tab.reveal = heading.map(|heading| Reveal::Heading(heading.to_string()));
         }
         self.load(id, path, true, cx);
     }
@@ -766,7 +809,15 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::word_count;
+    use super::{heading_offset, word_count};
+
+    #[test]
+    fn finds_headings_by_name_ignoring_case() {
+        let text = "# Top\n\nbody\n\n## The List\n";
+        assert_eq!(heading_offset(text, "the list"), Some(text.find("## The").unwrap()));
+        assert_eq!(heading_offset(text, " Top "), Some(0));
+        assert_eq!(heading_offset(text, "missing"), None);
+    }
 
     #[test]
     fn counts_words_and_each_cjk_character() {
