@@ -11,7 +11,7 @@ mod meta;
 mod properties;
 
 pub use analysis::{
-    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, ImageRef, ImageSize, LineInfo, LineKind, LinkRef, PropertyRow, Style, TableBlock, TaskRef,
+    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, Drawing, DrawingKind, ImageRef, ImageSize, LineInfo, LineKind, LinkRef, PropertyRow, Style, TableBlock, TaskRef,
     analyze,
 };
 pub use display::{DisplayLine, display_line};

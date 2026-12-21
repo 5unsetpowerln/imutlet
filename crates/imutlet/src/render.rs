@@ -1,5 +1,5 @@
-//! Turning SVG (and what is drawn as SVG) into images the editor and the file viewer
-//! show. A picture is drawn as a PNG at twice its own size, so that it stays sharp on
+//! Turning SVG, and math and Mermaid diagrams drawn as SVG, into images the editor
+//! and the file viewer show. A picture is drawn as a PNG at twice its own size, so that it stays sharp on
 //! screens that scale, and is shown at its own size.
 
 use std::sync::{Arc, OnceLock};
@@ -48,6 +48,31 @@ pub fn svg(bytes: &[u8]) -> Result<Picture, String> {
     Ok(Picture { image: Arc::new(Image::from_bytes(ImageFormat::Png, png)), width, height })
 }
 
+/// Typesets TeX math with an em of `size` pixels, in the colour given as `#rrggbb`.
+pub fn math(tex: &str, display: bool, size: f32, colour: &str) -> Result<Picture, String> {
+    use ratex_types::{color::Color, math_style::MathStyle};
+    let ast = ratex_parser::parser::parse(tex).map_err(|error| error.to_string())?;
+    let style = if display { MathStyle::Display } else { MathStyle::Text };
+    let options = ratex_layout::LayoutOptions::default().with_style(style).with_color(Color::parse(colour).unwrap_or(Color::BLACK));
+    let layout = ratex_layout::layout(&ast, &options);
+    ratex_layout::validate_layout(&layout)?;
+    let list = ratex_layout::to_display_list(&layout);
+    let options = ratex_svg::SvgOptions { font_size: size as f64, padding: 2., embed_glyphs: true, ..Default::default() };
+    svg(ratex_svg::render_to_svg(&list, &options).as_bytes())
+}
+
+/// Draws a Mermaid diagram, in Mermaid's dark theme when `dark` and the diagram
+/// picks none of its own.
+pub fn mermaid(source: &str, dark: bool) -> Result<Picture, String> {
+    let source = if dark && !source.contains("%%{") {
+        format!("%%{{init: {{\"theme\": \"dark\"}}}}%%\n{source}")
+    } else {
+        source.to_string()
+    };
+    let output = merman::Renderer::new().render_svg(&source).map_err(|error| error.to_string())?;
+    svg(output.svg().as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,5 +87,16 @@ mod tests {
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 240);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 80);
         assert!(svg(b"not svg").is_err());
+    }
+
+    #[test]
+    fn draws_math_and_diagrams() {
+        let small = math("x", false, 16., "#ffffff").unwrap();
+        let tall = math(r"\frac{a}{b}", true, 16., "#ffffff").unwrap();
+        assert!(tall.height > small.height);
+        assert!(math(r"\frac{a}", true, 16., "#ffffff").is_err());
+        let diagram = mermaid("flowchart LR\n  A --> B", true).unwrap();
+        assert!(diagram.width > diagram.height);
+        assert!(mermaid("flowchart LR\n  A --", false).is_err());
     }
 }

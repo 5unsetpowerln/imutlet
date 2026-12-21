@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use gpui::{App, Bounds, ContentMask, Context, Corners, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Image, InspectorElementId, LayoutId, PathBuilder, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style as LayoutStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size};
 use imutlet_highlight::Token;
-use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, ImageSize, LineInfo, LineKind, PropertyRow, Style, TASK_OPEN, display_line};
+use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, Drawing, DrawingKind, ImageSize, LineInfo, LineKind, PropertyRow, Style, TASK_OPEN, display_line};
 
 use super::embed::{EmbedLayout, layout_embed};
 use super::table::{TableRow, callout_color};
@@ -218,13 +218,70 @@ impl Editor {
         (info.property_row, info.spans.len(), info.hidden.len(), info.replacements.len()).hash(&mut hasher);
         f32::from(width).to_bits().hash(&mut hasher);
         theme::text_scale().to_bits().hash(&mut hasher);
+        match self.drawing_at(row) {
+            Some(ImageState::Ready { width, height, .. }) => (1u8, width.to_bits(), height.to_bits()).hash(&mut hasher),
+            Some(ImageState::Failed(reason)) => (2u8, reason).hash(&mut hasher),
+            _ => {}
+        }
         hasher.finish()
+    }
+
+    fn drawing_key(&self, drawing: &Drawing) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (drawing.kind, &drawing.source, theme::is_light(), theme::text_scale().to_bits()).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The picture of the drawing whose first row is `row`.
+    fn drawing_at(&self, row: usize) -> Option<&ImageState> {
+        let drawing = self.analysis.drawings.get(self.analysis.lines.get(row)?.drawing?)?;
+        (*drawing.rows.start() == row).then(|| self.drawings.get(&self.drawing_key(drawing))).flatten()
+    }
+
+    /// Draws, in the background, the drawings of the note that have no picture yet,
+    /// and forgets the pictures of drawings it no longer has.
+    fn request_drawings(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<(u64, DrawingKind, String)> =
+            self.analysis.drawings.iter().map(|drawing| (self.drawing_key(drawing), drawing.kind, drawing.source.clone())).collect();
+        self.drawings.retain(|key, _| keys.iter().any(|(wanted, ..)| wanted == key));
+        let size = f32::from(row_style(&LineInfo::default(), false).font_size) * 1.15;
+        let light = theme::is_light();
+        let text: gpui::Rgba = color(theme::TEXT).into();
+        let colour = format!("#{:02x}{:02x}{:02x}", (text.r * 255.).round() as u8, (text.g * 255.).round() as u8, (text.b * 255.).round() as u8);
+        for (key, kind, source) in keys {
+            if self.drawings.contains_key(&key) {
+                continue;
+            }
+            self.drawings.insert(key, ImageState::Loading);
+            let colour = colour.clone();
+            let drawn = cx.background_executor().spawn(async move {
+                let picture = match kind {
+                    DrawingKind::Mermaid => crate::render::mermaid(&source, !light),
+                    DrawingKind::Math => crate::render::math(&source, true, size, &colour),
+                };
+                match picture {
+                    Ok(picture) => ImageState::Ready { image: picture.image, width: picture.width, height: picture.height },
+                    Err(error) => ImageState::Failed(error),
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let state = drawn.await;
+                this.update(cx, |this, cx| {
+                    if this.drawings.contains_key(&key) {
+                        this.drawings.insert(key, state);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     pub(super) fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Rc<Layout> {
         self.refresh_analysis();
-        let hidden = self.hidden_rows();
-        self.hidden = hidden.clone();
+        self.request_drawings(cx);
+        let mut hidden = self.hidden_rows();
         for (source, wiki) in std::mem::take(&mut self.wanted_images) {
             cx.emit(EditorEvent::NeedImage { source, wiki });
         }
@@ -242,6 +299,14 @@ impl Editor {
             self.analysis.active_rows(buffer.row_for_offset(range.start)..=buffer.row_for_offset(range.end))
         };
         let row_count = buffer.line_count();
+        // A drawing shown as its picture keeps only its first row, where the picture is.
+        for drawing in &self.analysis.drawings {
+            let pictured = matches!(self.drawings.get(&self.drawing_key(drawing)), Some(ImageState::Ready { .. }));
+            if pictured && !active_rows.contains(drawing.rows.start()) {
+                drawing.rows.clone().skip(1).for_each(|row| hidden[row] = true);
+            }
+        }
+        self.hidden = hidden.clone();
 
         // Heights: measured where known, estimated elsewhere.
         let keys: Vec<u64> = (0..row_count)
@@ -362,8 +427,16 @@ impl Editor {
         window: &mut Window,
     ) -> LineLayout {
         let info = &self.analysis.lines[row];
-        let style = row_style(info, active);
-        let display = display_line(self.document.buffer().line(row), info, active);
+        // A drawing shown as its picture puts the picture where its first row was.
+        let drawing = self.drawing_at(row).filter(|_| !active);
+        let pictured = drawing.filter(|state| matches!(state, ImageState::Ready { .. }));
+        let plain = LineInfo::default();
+        let shown = if pictured.is_some() { &plain } else { info };
+        let style = row_style(shown, active && pictured.is_none());
+        let display = match pictured {
+            Some(_) => display_line("", &plain, false),
+            None => display_line(self.document.buffer().line(row), info, active),
+        };
         let runs = self.runs(row, &display, &style, active);
         let wrap_width = (text_width - style.indent - if style.code_background { px(CODE_INSET) } else { px(0.) }).max(px(40.));
         let wrapped = window
@@ -372,7 +445,8 @@ impl Editor {
             .ok()
             .and_then(|lines| lines.into_iter().next())
             .unwrap_or_default();
-        let label = (info.kind == LineKind::FenceOpen && !active).then(|| {
+        // A drawing's row shows its picture, or why it was not drawn, instead of the language.
+        let label = (info.kind == LineKind::FenceOpen && !active && drawing.is_none()).then(|| {
             let language = info
                 .code_block
                 .and_then(|block| self.analysis.code_blocks[block].language.clone())
@@ -397,7 +471,7 @@ impl Editor {
             style,
             display,
             wrapped,
-            kind: info.kind.clone(),
+            kind: shown.kind.clone(),
             quote_depth: info.quote_depth,
             callout: info.callout,
             fold: None,
@@ -416,19 +490,19 @@ impl Editor {
             }
         }
         let column = f32::from(text_width - style.indent);
-        let states: Vec<(&ImageState, Option<ImageSize>)> = info
-            .images
-            .iter()
-            .filter_map(|image| Some((self.images.get(&image.source)?, image.size)))
-            .filter(|(state, _)| !matches!(state, ImageState::Loading))
-            .collect();
+        // The images the line embeds, or its drawing's picture or why it was not drawn.
+        let states: Vec<(&ImageState, Option<ImageSize>, bool)> = match drawing {
+            Some(state) => vec![(state, None, true)],
+            None => info.images.iter().filter_map(|image| Some((self.images.get(&image.source)?, image.size, false))).collect(),
+        };
+        let states: Vec<_> = states.into_iter().filter(|(state, ..)| !matches!(state, ImageState::Loading)).collect();
         // A line that is only an embed (its syntax hidden) shows the image in its place.
         let mut y = if !active && !states.is_empty() && line.display.text.trim().is_empty() {
             text_origin.y
         } else {
             line.bottom
         };
-        for (state, wanted) in states {
+        for (state, wanted, drawn) in states {
             match state {
                 ImageState::Ready { image, width, height } => {
                     // A size the embed asks for wins over the image's own, within the column.
@@ -445,7 +519,18 @@ impl Editor {
                     y = origin.y + size.height + px(IMAGE_GAP / 2.);
                 }
                 ImageState::Failed(reason) => {
-                    let text = format!("Image not shown: {reason}");
+                    let text = if drawn {
+                        // The first line of the reason, as much of it as fits in the column.
+                        let reason = reason.lines().next().unwrap_or_default();
+                        let fits = ((column - 40.) / (NOTE_SIZE * 0.56)).max(20.) as usize - "Not drawn: ".len();
+                        let mut short: String = reason.chars().take(fits).collect();
+                        if short.len() < reason.len() {
+                            short.push('\u{2026}');
+                        }
+                        format!("Not drawn: {short}")
+                    } else {
+                        format!("Image not shown: {reason}")
+                    };
                     let run = TextRun {
                         len: text.len(),
                         font: text_font(),

@@ -209,6 +209,8 @@ pub struct LineInfo {
     pub table: Option<usize>,
     /// The code block this line belongs to, as an index into `Analysis::code_blocks`.
     pub code_block: Option<usize>,
+    /// The drawing this line belongs to, as an index into `Analysis::drawings`.
+    pub drawing: Option<usize>,
     /// Styled ranges. They may overlap; overlapping styles combine.
     pub spans: Vec<(Range<usize>, Style)>,
     /// Syntax hidden while the cursor is not on the line.
@@ -229,10 +231,28 @@ pub struct CodeBlock {
     pub content: Range<usize>,
 }
 
+/// What a drawing is drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DrawingKind {
+    Mermaid,
+    Math,
+}
+
+/// A block shown as a picture while the cursor is outside it: a mermaid code block,
+/// or display math on lines of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drawing {
+    pub kind: DrawingKind,
+    pub rows: RangeInclusive<usize>,
+    /// What is drawn: the code without its fences, the math without its `$$`.
+    pub source: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
     pub lines: Vec<LineInfo>,
     pub code_blocks: Vec<CodeBlock>,
+    pub drawings: Vec<Drawing>,
     pub tables: Vec<TableBlock>,
     pub frontmatter: Option<RangeInclusive<usize>>,
 }
@@ -244,7 +264,7 @@ impl Analysis {
     pub fn active_rows(&self, rows: RangeInclusive<usize>) -> RangeInclusive<usize> {
         let mut start = *rows.start();
         let mut end = *rows.end();
-        let blocks = self.code_blocks.iter().map(|block| block.rows.clone());
+        let blocks = self.code_blocks.iter().map(|block| block.rows.clone()).chain(self.drawings.iter().map(|drawing| drawing.rows.clone()));
         let tables = self.tables.iter().map(|table| table.rows.clone());
         for block in blocks.chain(tables).chain(self.frontmatter.clone()) {
             if *block.start() <= end && start <= *block.end() {
@@ -264,6 +284,7 @@ pub fn analyze(text: &str) -> Analysis {
         lines: vec![LineInfo::default(); line_starts.len()],
         line_starts,
         code_blocks: Vec::new(),
+        drawings: Vec::new(),
         tables: Vec::new(),
         frontmatter: None,
         open: Vec::new(),
@@ -283,6 +304,7 @@ pub fn analyze(text: &str) -> Analysis {
     Analysis {
         lines: analyzer.lines,
         code_blocks: analyzer.code_blocks,
+        drawings: analyzer.drawings,
         tables: analyzer.tables,
         frontmatter: analyzer.frontmatter,
     }
@@ -301,6 +323,7 @@ struct Analyzer<'a> {
     line_starts: Vec<usize>,
     lines: Vec<LineInfo>,
     code_blocks: Vec<CodeBlock>,
+    drawings: Vec<Drawing>,
     tables: Vec<TableBlock>,
     frontmatter: Option<RangeInclusive<usize>>,
     open: Vec<Open>,
@@ -387,9 +410,14 @@ impl Analyzer<'_> {
                     self.marker(range.end - ticks..range.end);
                 }
             }
-            Event::InlineMath(_) | Event::DisplayMath(_) => {
+            Event::InlineMath(_) => {
                 self.extend_inner(&range);
                 self.span(range, Style::MATH);
+            }
+            Event::DisplayMath(tex) => {
+                self.extend_inner(&range);
+                self.span(range.clone(), Style::MATH);
+                self.display_math(&range, &tex);
             }
             Event::Html(_) | Event::InlineHtml(_) => {
                 self.extend_inner(&range);
@@ -600,7 +628,31 @@ impl Analyzer<'_> {
         } else {
             self.line_starts[content_rows.start]..self.line_range(content_rows.end - 1).end
         };
+        if language.as_deref().is_some_and(|language| language.eq_ignore_ascii_case("mermaid")) {
+            let source = self.text[content.clone()].to_string();
+            self.drawing(DrawingKind::Mermaid, first..=last, source);
+        }
         self.code_blocks.push(CodeBlock { language, rows: first..=last, content });
+    }
+
+    fn drawing(&mut self, kind: DrawingKind, rows: RangeInclusive<usize>, source: String) {
+        if rows.clone().any(|row| self.lines[row].drawing.is_some()) {
+            return;
+        }
+        for row in rows.clone() {
+            self.lines[row].drawing = Some(self.drawings.len());
+        }
+        self.drawings.push(Drawing { kind, rows, source });
+    }
+
+    /// Display math is drawn when nothing but space shares its lines.
+    fn display_math(&mut self, range: &Range<usize>, tex: &str) {
+        let (first, last) = (self.row(range.start), self.last_row(range));
+        let before = &self.text[self.line_starts[first]..range.start];
+        let after = &self.text[range.end..self.line_range(last).end];
+        if before.trim().is_empty() && after.trim().is_empty() && !tex.trim().is_empty() {
+            self.drawing(DrawingKind::Math, first..=last, tex.trim().to_string());
+        }
     }
 
     fn block_quote(&mut self, range: &Range<usize>) {

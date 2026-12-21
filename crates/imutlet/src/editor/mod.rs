@@ -245,6 +245,9 @@ pub struct Editor {
     table_columns: HashMap<usize, table::TableColumns>,
     last_layout: Option<Rc<Layout>>,
     images: HashMap<String, ImageState>,
+    /// Pictures of the note's drawings (Mermaid diagrams, display math), by
+    /// `drawing_key`.
+    drawings: HashMap<u64, ImageState>,
     /// Images found by the analysis and not yet asked for.
     wanted_images: Vec<(String, bool)>,
     /// Ranges painted behind the text, as the find bar's matches.
@@ -285,6 +288,7 @@ impl Editor {
             table_columns: HashMap::new(),
             last_layout: None,
             images: HashMap::new(),
+            drawings: HashMap::new(),
             wanted_images: Vec::new(),
             marks: Vec::new(),
             suggestions: None,
