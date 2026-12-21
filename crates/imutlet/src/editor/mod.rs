@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, EntityInputHandler, EventEmitter, FocusHandle,
@@ -150,6 +151,17 @@ pub enum EditorEvent {
     PasteImage(Image),
     /// A link was clicked with the secondary modifier (ctrl, or cmd on macOS).
     OpenLink { target: String, wiki: bool },
+    /// The note embeds an image the editor has not got. Whoever owns the editor
+    /// loads it and hands it over with `set_image`.
+    NeedImage { source: String, wiki: bool },
+}
+
+/// An image a note embeds, by its source as written.
+#[derive(Clone)]
+pub enum ImageState {
+    Loading,
+    Ready { image: Arc<Image>, width: f32, height: f32 },
+    Failed(String),
 }
 
 type Tokens = Rc<Vec<(Range<usize>, Token)>>;
@@ -173,6 +185,9 @@ pub struct Editor {
     selecting: bool,
     heights: HashMap<u64, Pixels>,
     last_layout: Option<Rc<Layout>>,
+    images: HashMap<String, ImageState>,
+    /// Images found by the analysis and not yet asked for.
+    wanted_images: Vec<(String, bool)>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -200,6 +215,8 @@ impl Editor {
             selecting: false,
             heights: HashMap::new(),
             last_layout: None,
+            images: HashMap::new(),
+            wanted_images: Vec::new(),
         }
     }
 
@@ -224,6 +241,9 @@ impl Editor {
             self.document.set_selection(selection);
         } else {
             self.scroll_y = px(0.);
+            // Another note: the same source may name another file.
+            self.images.clear();
+            self.wanted_images.clear();
         }
         // A new document counts versions from the start again.
         self.analysis_version = None;
@@ -246,6 +266,12 @@ impl Editor {
         let text = self.document.text();
         self.analysis = analyze(text);
         self.analysis_version = Some(version);
+        for image in self.analysis.lines.iter().flat_map(|line| &line.images) {
+            if !self.images.contains_key(&image.source) {
+                self.images.insert(image.source.clone(), ImageState::Loading);
+                self.wanted_images.push((image.source.clone(), image.wiki));
+            }
+        }
         if self.token_cache.len() > 256 {
             self.token_cache.clear();
         }
@@ -263,6 +289,11 @@ impl Editor {
             block_tokens.push(tokens);
         }
         self.block_tokens = block_tokens;
+    }
+
+    pub fn set_image(&mut self, source: &str, state: ImageState, cx: &mut Context<Self>) {
+        self.images.insert(source.to_string(), state);
+        cx.notify();
     }
 
     fn move_to(&mut self, offset: usize, select: bool, window: &mut Window, cx: &mut Context<Self>) {

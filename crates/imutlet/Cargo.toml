@@ -9,6 +9,7 @@ anyhow.workspace = true
 futures = "0.3.34"
 gpui.workspace = true
 gpui_platform.workspace = true
+imagesize = "0.15.0"
 imutlet_highlight = { path = "../highlight" }
 imutlet_markdown = { path = "../markdown" }
 imutlet_remote = { path = "../remote" }

@@ -12,12 +12,12 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, ClickEvent, Context, Entity, Focusable, KeyBinding, SharedString, Subscription, Task, Window, actions, div,
-    prelude::*, px,
+    App, ClickEvent, Context, Entity, Focusable, Image, ImageFormat, KeyBinding, SharedString, Subscription, Task,
+    Window, actions, div, prelude::*, px,
 };
 use imutlet_remote::{Entry, Error, Fs, LocalFs, SshOptions, SshTarget, connect_ssh};
 
-use crate::editor::{Editor, EditorEvent, primary};
+use crate::editor::{Editor, EditorEvent, ImageState, primary};
 use crate::theme::{self, color};
 
 actions!(workspace, [Save, NewNote]);
@@ -60,6 +60,95 @@ pub fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
 
+/// Resolves `.` and `..` in a vault path; `..` never leaves the vault.
+fn normalize(path: &str) -> String {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// Decodes the %XX escapes a markdown link may use, as %20 for a space.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = bytes.get(index + 1..index + 3).and_then(|hex| std::str::from_utf8(hex).ok());
+        match (bytes[index], hex.and_then(|hex| u8::from_str_radix(hex, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                index += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn image_format(path: &str) -> Option<ImageFormat> {
+    let extension = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::Webp,
+        "gif" => ImageFormat::Gif,
+        "svg" => ImageFormat::Svg,
+        "bmp" => ImageFormat::Bmp,
+        "tif" | "tiff" => ImageFormat::Tiff,
+        "ico" => ImageFormat::Ico,
+        _ => return None,
+    })
+}
+
+/// An image read from the vault, sized without decoding it.
+fn image_state(path: &str, bytes: Vec<u8>) -> ImageState {
+    let Some(format) = image_format(path) else {
+        return ImageState::Failed(format!("{path} is not an image this app shows"));
+    };
+    let (width, height) = match imagesize::blob_size(&bytes) {
+        Ok(size) => (size.width as f32, size.height as f32),
+        // imagesize does not read SVG; draw it at a modest size.
+        Err(_) if format == ImageFormat::Svg => (320., 240.),
+        Err(error) => return ImageState::Failed(format!("{path}: {error}")),
+    };
+    if width < 1. || height < 1. {
+        return ImageState::Failed(format!("{path} has no pixels"));
+    }
+    ImageState::Ready { image: Arc::new(Image::from_bytes(format, bytes)), width, height }
+}
+
+/// Every file of the vault, by walking its folders (hidden ones left out).
+fn walk(fs: &dyn Fs) -> Vec<String> {
+    const LIMIT: usize = 200_000;
+    let mut files = Vec::new();
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = fs.list(&folder) else {
+            continue;
+        };
+        for entry in entries.into_iter().filter(|entry| !entry.name.starts_with('.')) {
+            let path = join(&folder, &entry.name);
+            if entry.is_dir {
+                folders.push(path);
+            } else if files.len() < LIMIT {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 struct OpenNote {
     path: String,
     /// The modification time of the version on disk this one is based on.
@@ -85,6 +174,9 @@ pub struct Workspace {
     /// Folder listings by path, for the folders shown.
     listings: HashMap<String, Vec<Entry>>,
     expanded: HashSet<String>,
+    /// Every file of the vault by its name, for links and embeds that name a file
+    /// wherever it is (`[[Note]]`, `![[image.png]]`).
+    index: HashMap<String, Vec<String>>,
     note: Option<OpenNote>,
     editor: Entity<Editor>,
     save_task: Option<Task<()>>,
@@ -96,7 +188,9 @@ impl Workspace {
     pub fn new(location: Location, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| Editor::new("", cx));
         window.focus(&editor.focus_handle(cx), cx);
-        let subscription = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| this.on_editor_event(event, cx));
+        let subscription = cx.subscribe_in(&editor, window, |this, _, event: &EditorEvent, window, cx| {
+            this.on_editor_event(event, window, cx)
+        });
 
         let label = location.label();
         let (changes_tx, mut changes) = mpsc::unbounded::<Vec<String>>();
@@ -127,6 +221,7 @@ impl Workspace {
             status: Some("Opening...".into()),
             listings: HashMap::new(),
             expanded: HashSet::new(),
+            index: HashMap::new(),
             note: None,
             editor,
             save_task: None,
@@ -154,6 +249,13 @@ impl Workspace {
         self.status = watching.map(|error| format!("Changes made elsewhere will not show: {error}"));
         self.expanded.insert(String::new());
         self.load_dir(String::new(), cx);
+        self.run(cx, walk, |this, files, cx| {
+            for path in files {
+                this.index_file(path);
+            }
+            cx.notify();
+        })
+        .detach();
         if let Some(path) = initial {
             self.open(path, cx);
         }
@@ -274,15 +376,68 @@ impl Workspace {
         cx.notify();
     }
 
-    fn on_editor_event(&mut self, event: &EditorEvent, cx: &mut Context<Self>) {
+    fn index_file(&mut self, path: String) {
+        let name = path.rsplit('/').next().unwrap_or_default().to_string();
+        let paths = self.index.entry(name).or_default();
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+
+    /// The vault path a link or embed in the open note points at. A wiki target names
+    /// a file anywhere in the vault (the one with the shortest path wins, as when
+    /// a link names a file alone); any other target is relative to the note's folder.
+    fn resolve(&self, target: &str, wiki: bool) -> String {
+        let here = self.note.as_ref().map_or("", |note| parent(&note.path));
+        if wiki {
+            let name = target.rsplit('/').next().unwrap_or_default();
+            let suffix = format!("/{target}");
+            let found = self.index.get(name).and_then(|paths| {
+                paths
+                    .iter()
+                    .filter(|path| *path == target || path.ends_with(&suffix))
+                    .min_by_key(|path| path.len())
+            });
+            if let Some(path) = found {
+                return path.clone();
+            }
+        }
+        let target = percent_decode(target);
+        match target.strip_prefix('/') {
+            Some(from_root) => normalize(from_root),
+            None => normalize(&join(here, &target)),
+        }
+    }
+
+    fn on_editor_event(&mut self, event: &EditorEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event {
             EditorEvent::Changed => {
                 self.schedule_save(cx);
                 cx.notify();
             }
             EditorEvent::OpenLink { target, wiki } => self.open_link(target, *wiki, cx),
+            EditorEvent::NeedImage { source, wiki } => self.load_image(source.clone(), *wiki, cx),
             EditorEvent::PasteImage(_) => {}
         }
+    }
+
+    fn load_image(&mut self, source: String, wiki: bool, cx: &mut Context<Self>) {
+        if source.contains("://") || source.starts_with("data:") {
+            let state = ImageState::Failed("images from the web are not loaded".into());
+            self.editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
+            return;
+        }
+        let note = self.note.as_ref().map(|note| note.path.clone());
+        let path = self.resolve(&source, wiki);
+        self.run(cx, move |fs| fs.read(&path).map(|file| image_state(&path, file.bytes)), move |this, result, cx| {
+            // The note changed meanwhile: the source may mean another file there.
+            if this.note.as_ref().map(|note| &note.path) != note.as_ref() {
+                return;
+            }
+            let state = result.unwrap_or_else(|error| ImageState::Failed(error.to_string()));
+            this.editor.update(cx, |editor, cx| editor.set_image(&source, state, cx));
+        })
+        .detach();
     }
 
     fn open_link(&mut self, target: &str, wiki: bool, cx: &mut Context<Self>) {
@@ -299,19 +454,7 @@ impl Workspace {
         } else {
             format!("{target}.md")
         };
-        let here = self.note.as_ref().map_or("", |note| parent(&note.path)).to_string();
-        // A wiki link names a note anywhere in the vault: look in the folders loaded.
-        let found = wiki
-            .then(|| {
-                self.listings.iter().find_map(|(dir, entries)| {
-                    entries
-                        .iter()
-                        .find(|entry| !entry.is_dir && entry.name == name)
-                        .map(|entry| join(dir, &entry.name))
-                })
-            })
-            .flatten();
-        let path = found.unwrap_or_else(|| join(&here, name.trim_start_matches("./")));
+        let path = self.resolve(&name, wiki);
         self.open(path, cx);
     }
 
@@ -373,7 +516,10 @@ impl Workspace {
                 Err(Error::Io("no free name for a new note".into()))
             },
             |this, result, cx| match result {
-                Ok(path) => this.open(path, cx),
+                Ok(path) => {
+                    this.index_file(path.clone());
+                    this.open(path, cx);
+                }
                 Err(error) => {
                     this.status = Some(format!("Could not create a note: {error}"));
                     cx.notify();

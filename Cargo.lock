@@ -2474,6 +2474,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "imagesize",
  "imutlet_highlight",
  "imutlet_markdown",
  "imutlet_remote",

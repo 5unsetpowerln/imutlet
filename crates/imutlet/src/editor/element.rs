@@ -9,16 +9,17 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, InspectorElementId,
+    App, Bounds, ContentMask, Context, Corners, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Image, InspectorElementId,
     LayoutId, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style as LayoutStyle, TextAlign, TextRun,
     UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size,
 };
 use imutlet_highlight::Token;
 use imutlet_markdown::{DisplayLine, LineInfo, LineKind, Style, TASK_OPEN, display_line};
 
-use super::Editor;
+use super::{Editor, EditorEvent, ImageState};
 use crate::theme::{self, color, color_alpha, mono_font, text_font, token_color};
 
 const PADDING_X: f32 = 40.;
@@ -31,6 +32,8 @@ const CODE_INSET: f32 = 14.;
 const QUOTE_INDENT: f32 = 18.;
 /// How wide a selected line break is drawn.
 const NEWLINE_WIDTH: f32 = 7.;
+const IMAGE_GAP: f32 = 8.;
+const MAX_IMAGE_HEIGHT: f32 = 640.;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RowStyle {
@@ -121,6 +124,8 @@ pub(super) struct LineLayout {
     quote_depth: u8,
     /// The language shown on an inactive opening fence.
     label: Option<ShapedLine>,
+    /// The images the line embeds, under its text.
+    images: Vec<(Bounds<Pixels>, Arc<Image>)>,
 }
 
 impl LineLayout {
@@ -160,8 +165,11 @@ impl Editor {
         hasher.finish()
     }
 
-    pub(super) fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App) -> Rc<Layout> {
+    pub(super) fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Rc<Layout> {
         self.refresh_analysis();
+        for (source, wiki) in std::mem::take(&mut self.wanted_images) {
+            cx.emit(EditorEvent::NeedImage { source, wiki });
+        }
         let text_width = (bounds.size.width - px(2. * PADDING_X)).min(px(MAX_TEXT_WIDTH)).max(px(120.));
         let text_left = bounds.left() + (bounds.size.width - text_width) / 2.;
         let selection = self.document.selection();
@@ -299,8 +307,20 @@ impl Editor {
             kind: info.kind.clone(),
             quote_depth: info.quote_depth,
             label,
+            images: Vec::new(),
         };
         line.bottom = text_origin.y + line.text_height() + style.pad_bottom;
+        let column = f32::from(text_width - style.indent);
+        for image in &info.images {
+            let Some(ImageState::Ready { image, width, height }) = self.images.get(&image.source) else {
+                continue;
+            };
+            let scale = (column / width).min(MAX_IMAGE_HEIGHT / height).min(1.);
+            let size = size(px(width * scale), px(height * scale));
+            let origin = point(text_origin.x, line.bottom + px(IMAGE_GAP / 2.));
+            line.images.push((Bounds::new(origin, size), image.clone()));
+            line.bottom = origin.y + size.height + px(IMAGE_GAP / 2.);
+        }
         line
     }
 
@@ -624,6 +644,12 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
         if let Some(label) = &line.label {
             let x = layout.text_left + layout.text_width - label.width() - px(10.);
             let _ = label.paint(point(x, line.top + px(3.)), px(16.), TextAlign::Left, None, window, cx);
+        }
+    }
+    for (bounds, image) in layout.lines.iter().flat_map(|line| &line.images) {
+        // Decoded once by gpui's asset cache; the frame is drawn again when it is ready.
+        if let Some(render) = image.clone().use_render_image(window, cx) {
+            let _ = window.paint_image(*bounds, *bounds, Corners::all(px(4.)), render, 0, false);
         }
     }
     if focused && let Some(cursor) = layout.cursor {
