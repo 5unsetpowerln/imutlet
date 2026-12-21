@@ -32,6 +32,7 @@ mod links;
 mod panels;
 mod picker;
 mod search;
+mod session;
 mod settings_view;
 mod suggest;
 mod tabs;
@@ -318,6 +319,12 @@ pub struct Workspace {
     panes: Vec<Pane>,
     /// The pane that takes what is opened.
     pane: usize,
+    /// The layout kept in the vault, read and waiting for the next render to open it.
+    restore: Option<session::SavedLayout>,
+    /// The last layout seen, to write it only when it changes.
+    layout_signature: Option<u64>,
+    /// Writes the layout once it has stayed the same for a moment.
+    layout_task: Option<Task<()>>,
     next_tab: usize,
     /// Notes opened lately, the latest first, for the quick switcher.
     recent: Vec<String>,
@@ -400,6 +407,9 @@ impl Workspace {
             index: HashMap::new(),
             panes: Vec::new(),
             pane: 0,
+            restore: None,
+            layout_signature: None,
+            layout_task: None,
             next_tab: 0,
             recent: Vec::new(),
             cache: NoteCache::default(),
@@ -449,11 +459,16 @@ impl Workspace {
         self.expanded.insert(String::new());
         self.load_vault_settings(cx);
         self.load_dir(String::new(), cx);
-        self.run(cx, walk, |this, files, cx| {
+        // A note asked for on the command line replaces the kept layout.
+        let restore = initial.is_none();
+        self.run(cx, walk, move |this, files, cx| {
             for path in files {
                 this.index_file(path);
             }
             this.fill_cache(cx);
+            if restore {
+                this.load_layout(cx);
+            }
             cx.notify();
         })
         .detach();
@@ -746,6 +761,8 @@ fn header_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_layout(window, cx);
+        self.watch_layout(cx);
         if let Some(graph) = self.graph.as_mut().filter(|graph| graph.needs_focus) {
             graph.needs_focus = false;
             if let Some(focus) = graph.focus_handle.clone() {
