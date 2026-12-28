@@ -22,6 +22,16 @@ pub(super) struct SavedPane {
     pub active: usize,
 }
 
+/// Where a note was when it was last closed: its selection and how far it was
+/// scrolled, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct SavedPosition {
+    pub anchor: usize,
+    pub head: usize,
+    pub scroll: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct SavedLayout {
@@ -32,6 +42,8 @@ pub(super) struct SavedLayout {
     /// The widths of the left and right sidebars, in pixels.
     pub sidebar_width: Option<u32>,
     pub panel_width: Option<u32>,
+    /// Where each note was when its tab last left it.
+    pub positions: std::collections::BTreeMap<String, SavedPosition>,
 }
 
 impl Workspace {
@@ -50,6 +62,26 @@ impl Workspace {
             tree: Some(self.pane_tree.clone()),
             sidebar_width: Some(self.sidebar_width.round() as u32),
             panel_width: Some(self.panel_width.round() as u32),
+            positions: self.positions.clone(),
+        }
+    }
+
+    /// Keeps where tab `id` is in its note, for when the note opens again.
+    pub(super) fn remember_position(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some((path, editor)) = self.tab(id).and_then(|tab| Some((tab.note.as_ref()?.path.clone(), tab.editor.clone()))) else {
+            return;
+        };
+        let (anchor, head, scroll) = editor.read(cx).position();
+        self.positions.insert(path, SavedPosition { anchor, head, scroll: scroll.round() as u32 });
+    }
+
+    /// Positions follow a file or folder that moved.
+    pub(super) fn positions_moved(&mut self, from: &str, to: &str) {
+        let moved: Vec<String> = self.positions.keys().filter(|path| super::files::inside(path, from)).cloned().collect();
+        for path in moved {
+            if let Some(position) = self.positions.remove(&path) {
+                self.positions.insert(format!("{to}{}", &path[from.len()..]), position);
+            }
         }
     }
 
@@ -109,6 +141,7 @@ impl Workspace {
         let Some(layout) = self.restore.take() else {
             return;
         };
+        self.positions = layout.positions;
         if let Some(width) = layout.sidebar_width {
             self.sidebar_width = width as f32;
         }
@@ -156,11 +189,13 @@ mod tests {
             tree: Some(super::super::split::Node::row(2)),
             sidebar_width: Some(300),
             panel_width: None,
+            positions: [("a.md".to_string(), SavedPosition { anchor: 4, head: 9, scroll: 120 })].into(),
         };
         let bytes = serde_json::to_vec(&layout).unwrap();
         assert_eq!(serde_json::from_slice::<SavedLayout>(&bytes).unwrap(), layout);
         let partial: SavedLayout = serde_json::from_str(r#"{"panes": [{"tabs": ["a.md"]}]}"#).unwrap();
         assert_eq!(partial.panes[0].active, 0);
         assert_eq!(partial.pane, 0);
+        assert!(partial.positions.is_empty());
     }
 }

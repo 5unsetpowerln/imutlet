@@ -565,6 +565,7 @@ impl Workspace {
         self.listings.retain(|dir, _| !inside(dir, from));
         self.cache.moved(from, to);
         self.bookmarks_moved(from, to, cx);
+        self.positions_moved(from, to);
         let follow = |path: &mut String| {
             if inside(path, from) {
                 *path = format!("{to}{}", &path[from.len()..]);

@@ -362,6 +362,25 @@ impl Editor {
         cx.notify();
     }
 
+    /// Where the editor is in its note: the selection's anchor and head, and how far
+    /// it is scrolled, in pixels.
+    pub fn position(&self) -> (usize, usize, f32) {
+        let selection = self.document.selection();
+        (selection.anchor, selection.head, f32::from(self.scroll_y))
+    }
+
+    /// Goes back to a position taken with `position`, as far as the text allows.
+    pub fn set_position(&mut self, anchor: usize, head: usize, scroll: f32, cx: &mut Context<Self>) {
+        let buffer = self.document.buffer();
+        let clip = |offset: usize| buffer.clip(offset.min(buffer.len()));
+        let selection = Selection::new(clip(anchor), clip(head));
+        self.document.set_selection(selection);
+        self.scroll_y = px(scroll.max(0.));
+        self.autoscroll = false;
+        self.goal_x = None;
+        cx.notify();
+    }
+
     pub fn selected_range(&self) -> Range<usize> {
         self.document.selection().range()
     }

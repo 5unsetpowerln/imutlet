@@ -304,6 +304,9 @@ impl Workspace {
     /// Reads a note into a tab. With `remember`, the note it showed can be gone back to.
     pub(super) fn load(&mut self, id: usize, path: String, remember: bool, cx: &mut Context<Self>) {
         self.save(id, false, cx);
+        if self.tab(id).and_then(Tab::path).is_some_and(|current| current != path) {
+            self.remember_position(id, cx);
+        }
         let Some(tab) = self.tab_mut(id) else {
             return;
         };
@@ -333,6 +336,7 @@ impl Workspace {
                         .and_then(|tab| Some((tab.editor.read(cx).text().to_string(), tab.note.as_ref()?.modified)));
                     let (text, modified) =
                         twin.unwrap_or_else(|| (String::from_utf8_lossy(&file.bytes).into_owned(), file.modified));
+                    let position = this.positions.get(&path).copied();
                     let tab = this.tab_mut(id).expect("checked above");
                     tab.opening = None;
                     tab.file = None;
@@ -344,8 +348,11 @@ impl Workspace {
                             Some(Reveal::Heading(heading)) => heading_offset(&text, &heading).map(|offset| offset..offset),
                             None => None,
                         };
-                        if let Some(range) = range {
-                            editor.select_range(range, cx);
+                        match (range, position) {
+                            (Some(range), _) => editor.select_range(range, cx),
+                            // Where the note was when a tab last left it.
+                            (None, Some(at)) => editor.set_position(at.anchor, at.head, at.scroll as f32, cx),
+                            (None, None) => {}
                         }
                         editor.version()
                     });
@@ -784,6 +791,7 @@ impl Workspace {
 
     /// Takes a tab away without saving it.
     pub(super) fn drop_tab(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_position(id, cx);
         let Some(pane_index) = self.panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == id)) else {
             return;
         };

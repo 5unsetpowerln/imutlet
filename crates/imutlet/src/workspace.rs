@@ -382,6 +382,8 @@ pub struct Workspace {
     restore: Option<session::SavedLayout>,
     /// The last layout seen, to write it only when it changes.
     layout_signature: Option<u64>,
+    /// Where each note was when a tab last left it, kept with the layout.
+    positions: std::collections::BTreeMap<String, session::SavedPosition>,
     /// Writes the layout once it has stayed the same for a moment.
     layout_task: Option<Task<()>>,
     /// The linked note shown while the mouse rests on a link.
@@ -494,6 +496,7 @@ impl Workspace {
             pane: 0,
             restore: None,
             layout_signature: None,
+            positions: Default::default(),
             layout_task: None,
             preview: None,
             preview_generation: 0,
