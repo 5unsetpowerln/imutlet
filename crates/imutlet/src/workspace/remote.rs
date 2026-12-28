@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use gpui::{Context, Window};
-use imutlet_remote::{Fs, SshOptions, SshTarget, connect_ssh};
+use imutlet_remote::{Fs, SshOptions, SshTarget, connect_ssh, remote_home};
 
 use super::files::Overlay;
 use super::picker::{PickerItem, PickerTarget};
-use super::{Workspace, join, parent};
+use super::Workspace;
 
 /// A host to connect to, with the ssh options it needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +20,8 @@ pub(super) struct RemoteHost {
     pub ssh_args: Vec<String>,
 }
 
-/// A connection made to pick a folder, kept while the folders are shown.
+/// A connection made to pick a folder, kept while the folders are shown. It is rooted
+/// at the remote filesystem's root, so that any folder there can be reached.
 pub(super) struct RemoteBrowse {
     fs: Arc<dyn Fs>,
     target: SshTarget,
@@ -81,6 +82,19 @@ pub(super) fn parse_host(typed: &str) -> Option<RemoteHost> {
     Some(RemoteHost { destination, ssh_args })
 }
 
+/// The folder holding an absolute folder; `/` for `/` itself.
+fn absolute_parent(folder: &str) -> String {
+    match folder.trim_end_matches('/').rsplit_once('/') {
+        Some(("", _)) | None => "/".to_string(),
+        Some((parent, _)) => parent.to_string(),
+    }
+}
+
+/// A folder in an absolute folder.
+fn absolute_join(folder: &str, name: &str) -> String {
+    format!("{}/{name}", folder.trim_end_matches('/'))
+}
+
 /// The URL of a folder on a host: home-relative, as `notes` or `~/notes`, or absolute.
 fn folder_url(target: &SshTarget, folder: &str) -> String {
     let user = target.user.as_ref().map(|user| format!("{user}@")).unwrap_or_default();
@@ -129,7 +143,7 @@ impl Workspace {
             self.status = Some(format!("Not a host: {}", host.destination));
             return;
         };
-        target.path = "~".to_string();
+        target.path = "/".to_string();
         let mut options = SshOptions { extra_args: host.ssh_args.clone(), ..Default::default() };
         let askpass = crate::askpass::session().map(|(session, mut questions)| {
             options.askpass = session.askpass();
@@ -146,14 +160,21 @@ impl Workspace {
         self.status = Some(format!("Connecting to {}...", target.label()));
         cx.notify();
         let connecting = target.clone();
-        let connect = cx.background_executor().spawn(async move { connect_ssh(&connecting, &options) });
+        // The folders are shown from the home on, which the server rooted at / does not
+        // know, so the home is asked for over the same connection.
+        let connect = cx.background_executor().spawn(async move {
+            let fs = connect_ssh(&connecting, &options)?;
+            let home = remote_home(&connecting, &options)?;
+            Ok::<_, imutlet_remote::Error>((fs, home))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = connect.await;
             this.update_in(cx, |this, window, cx| match result {
-                Ok(fs) => {
+                Ok((fs, home)) => {
                     this.status = None;
                     let browse = Rc::new(RemoteBrowse { fs: Arc::new(fs), target, ssh_args: host.ssh_args, _askpass: askpass });
-                    this.show_remote_folder(browse, String::new(), window, cx);
+                    let start = if home.starts_with('/') { home } else { "/".to_string() };
+                    this.show_remote_folder(browse, start, window, cx);
                 }
                 Err(error) => {
                     this.status = Some(format!("Could not connect to {}: {error}", target.label()));
@@ -165,10 +186,10 @@ impl Workspace {
         .detach();
     }
 
-    /// Lists the folders in a folder of the remote home (`""` for the home itself).
+    /// Lists the folders in an absolute folder of the remote machine.
     fn show_remote_folder(&mut self, browse: Rc<RemoteBrowse>, folder: String, window: &mut Window, cx: &mut Context<Self>) {
         let fs = browse.fs.clone();
-        let listed = folder.clone();
+        let listed = folder.trim_start_matches('/').to_string();
         let list = cx.background_executor().spawn(async move { fs.list(&listed) });
         cx.spawn_in(window, async move |this, cx| {
             let result = list.await;
@@ -176,23 +197,22 @@ impl Workspace {
                 let mut names: Vec<String> = match result {
                     Ok(entries) => entries.into_iter().filter(|entry| entry.is_dir && !entry.name.starts_with('.')).map(|entry| entry.name).collect(),
                     Err(error) => {
-                        this.status = Some(format!("Could not list ~/{folder}: {error}"));
+                        this.status = Some(format!("Could not list {folder}: {error}"));
                         cx.notify();
                         return;
                     }
                 };
                 names.sort_by_key(|name| name.to_lowercase());
-                let shown = if folder.is_empty() { "~".to_string() } else { format!("~/{folder}") };
                 let host = browse.target.label();
-                let mut items = vec![PickerItem { label: format!("Open {shown} as the vault"), detail: String::new(), hint: host.clone() }];
+                let mut items = vec![PickerItem { label: format!("Open {folder} as the vault"), detail: String::new(), hint: host.clone() }];
                 let mut choices = vec![FolderChoice::Open];
-                if !folder.is_empty() {
-                    items.push(PickerItem { label: "..".into(), detail: String::new(), hint: String::new() });
-                    choices.push(FolderChoice::Show(parent(&folder).to_string()));
+                if folder != "/" {
+                    items.push(PickerItem { label: "..".into(), detail: absolute_parent(&folder), hint: String::new() });
+                    choices.push(FolderChoice::Show(absolute_parent(&folder)));
                 }
                 for name in names {
-                    items.push(PickerItem { label: format!("{name}/"), detail: shown.clone(), hint: String::new() });
-                    choices.push(FolderChoice::Show(join(&folder, &name)));
+                    items.push(PickerItem { label: format!("{name}/"), detail: folder.clone(), hint: String::new() });
+                    choices.push(FolderChoice::Show(absolute_join(&folder, &name)));
                 }
                 let target = PickerTarget::RemoteFolders { browse, folder, choices };
                 this.open_picker("Pick a folder, or type a path (~/notes, /srv/notes) and Shift+Enter...", items, target, window, cx);
@@ -233,6 +253,15 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walks_absolute_folders() {
+        assert_eq!(absolute_parent("/mnt/data"), "/mnt");
+        assert_eq!(absolute_parent("/mnt"), "/");
+        assert_eq!(absolute_parent("/"), "/");
+        assert_eq!(absolute_join("/", "mnt"), "/mnt");
+        assert_eq!(absolute_join("/mnt", "data"), "/mnt/data");
+    }
 
     #[test]
     fn reads_hosts_and_typed_destinations() {

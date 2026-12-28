@@ -178,6 +178,12 @@ fn find_imutlet(target: &SshTarget, options: &SshOptions) -> Result<String> {
     }
 }
 
+/// The home folder of the remote machine, as an absolute path.
+pub fn home_dir(target: &SshTarget, options: &SshOptions) -> Result<String> {
+    let home = run(target, options, &format!("sh -c {}", shell_quote("printf %s \"$HOME\"")), None)?;
+    Ok(home.trim().to_string())
+}
+
 /// Connects to a vault over ssh, serving it with `imutlet --server` on the remote machine.
 pub fn connect(target: &SshTarget, options: &SshOptions) -> Result<RemoteFs> {
     let imutlet = find_imutlet(target, options)?;
