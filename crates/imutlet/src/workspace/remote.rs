@@ -20,6 +20,43 @@ pub(super) struct RemoteHost {
     pub ssh_args: Vec<String>,
 }
 
+/// What an item of the remote picker does: open a remote vault opened before, or
+/// connect to a host to pick a folder there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RemoteChoice {
+    Vault(crate::settings::RecentVault),
+    Host(RemoteHost),
+}
+
+/// The remote picker's items: the remote vaults opened lately, each with its folder,
+/// then their hosts and the hosts of the ssh configuration, to pick another folder.
+pub(super) fn remote_choices(recent: &[crate::settings::RecentVault], config: &str) -> Vec<(RemoteChoice, PickerItem)> {
+    let mut choices: Vec<(RemoteChoice, PickerItem)> = Vec::new();
+    let mut hosts: Vec<(RemoteHost, &str)> = Vec::new();
+    for vault in recent {
+        let Some(target) = SshTarget::parse(&vault.target) else {
+            continue;
+        };
+        let item = PickerItem { label: format!("{}: {}", target.label(), target.path), detail: vault.ssh_args.join(" "), hint: "opened lately".into() };
+        choices.push((RemoteChoice::Vault(vault.clone()), item));
+        let host = RemoteHost { destination: target.label(), ssh_args: vault.ssh_args.clone() };
+        if !hosts.iter().any(|(known, _)| *known == host) {
+            hosts.push((host, "another folder"));
+        }
+    }
+    for name in config_hosts(config) {
+        let host = RemoteHost { destination: name, ssh_args: Vec::new() };
+        if !hosts.iter().any(|(known, _)| *known == host) {
+            hosts.push((host, "~/.ssh/config"));
+        }
+    }
+    for (host, from) in hosts {
+        let item = PickerItem { label: host.destination.clone(), detail: host.ssh_args.join(" "), hint: from.to_string() };
+        choices.push((RemoteChoice::Host(host), item));
+    }
+    choices
+}
+
 /// A connection made to pick a folder, kept while the folders are shown. It is rooted
 /// at the remote filesystem's root, so that any folder there can be reached.
 pub(super) struct RemoteBrowse {
@@ -109,32 +146,28 @@ fn folder_url(target: &SshTarget, folder: &str) -> String {
 }
 
 impl Workspace {
-    /// Lists the hosts opened lately and those of `~/.ssh/config`, to connect to one or
-    /// to one typed.
+    /// Lists the remote vaults opened lately, to open one again, and the hosts opened
+    /// lately and those of `~/.ssh/config`, to connect to one or to one typed.
     pub(super) fn open_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut hosts: Vec<(RemoteHost, &str)> = Vec::new();
-        for vault in crate::settings::AppSettings::load().recent_vaults {
-            if let Some(target) = SshTarget::parse(&vault.target) {
-                let host = RemoteHost { destination: target.label(), ssh_args: vault.ssh_args };
-                if !hosts.iter().any(|(known, _)| *known == host) {
-                    hosts.push((host, "opened lately"));
-                }
-            }
-        }
+        let recent = crate::settings::AppSettings::load().recent_vaults;
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         let config = home.and_then(|home| std::fs::read_to_string(std::path::Path::new(&home).join(".ssh").join("config")).ok());
-        for name in config_hosts(&config.unwrap_or_default()) {
-            let host = RemoteHost { destination: name, ssh_args: Vec::new() };
-            if !hosts.iter().any(|(known, _)| *known == host) {
-                hosts.push((host, "~/.ssh/config"));
-            }
+        let (choices, items) = remote_choices(&recent, &config.unwrap_or_default()).into_iter().unzip();
+        self.open_picker(
+            "Connect to: pick a vault or a host, or type user@host:port or an ssh command...",
+            items,
+            PickerTarget::Hosts(choices),
+            window,
+            cx,
+        );
+    }
+
+    /// Opens a remote vault opened before in a new window, at the folder it had.
+    pub(super) fn reopen_remote(&mut self, vault: crate::settings::RecentVault, cx: &mut Context<Self>) {
+        match crate::parse_target(&vault.target, vault.ssh_args) {
+            Ok((location, initial)) => crate::open_vault(location, initial, cx),
+            Err(error) => self.status = Some(error),
         }
-        let items = hosts
-            .iter()
-            .map(|(host, from)| PickerItem { label: host.destination.clone(), detail: host.ssh_args.join(" "), hint: from.to_string() })
-            .collect();
-        let hosts = hosts.into_iter().map(|(host, _)| host).collect();
-        self.open_picker("Connect to: pick a host, or type user@host:port or an ssh command...", items, PickerTarget::Hosts(hosts), window, cx);
     }
 
     /// Connects to a host to show its folders; what ssh asks is asked in this window.
@@ -253,6 +286,34 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_remote_vaults_with_their_folders_before_hosts() {
+        use crate::settings::RecentVault;
+        let vault = |target: &str, args: &[&str]| RecentVault { target: target.into(), ssh_args: args.iter().map(|arg| arg.to_string()).collect() };
+        let recent = [
+            vault("ssh://me@box:2233/~/notes", &["-i", "key"]),
+            vault("/home/me/local", &[]),
+            vault("ssh://box/mnt/data/wiki", &[]),
+            vault("ssh://me@box:2233/~", &["-i", "key"]),
+        ];
+        let choices = remote_choices(&recent, "Host box other *.lan\n");
+        let labels: Vec<(&str, &str)> = choices.iter().map(|(_, item)| (item.label.as_str(), item.hint.as_str())).collect();
+        assert_eq!(
+            labels,
+            [
+                ("me@box:2233: ~/notes", "opened lately"),
+                ("box: /mnt/data/wiki", "opened lately"),
+                ("me@box:2233: ~", "opened lately"),
+                ("me@box:2233", "another folder"),
+                ("box", "another folder"),
+                ("other", "~/.ssh/config"),
+            ]
+        );
+        assert_eq!(choices[0].0, RemoteChoice::Vault(recent[0].clone()));
+        assert_eq!(choices[3].1.detail, "-i key");
+        assert_eq!(choices[4].0, RemoteChoice::Host(RemoteHost { destination: "box".into(), ssh_args: Vec::new() }));
+    }
 
     #[test]
     fn walks_absolute_folders() {

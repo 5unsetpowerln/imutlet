@@ -38,8 +38,8 @@ pub(super) enum PickerTarget {
     Vaults(Vec<crate::settings::RecentVault>),
     /// Folders to move a file into, with the file's path.
     Folders { path: String, folders: Vec<String> },
-    /// ssh hosts to connect to, to pick a folder there.
-    Hosts(Vec<super::remote::RemoteHost>),
+    /// Remote vaults to open again, and ssh hosts to connect to, to pick a folder there.
+    Hosts(Vec<super::remote::RemoteChoice>),
     /// The folders in a folder of a remote home, and what each item does.
     RemoteFolders { browse: std::rc::Rc<super::remote::RemoteBrowse>, folder: String, choices: Vec<super::remote::FolderChoice> },
 }
@@ -289,9 +289,10 @@ impl Workspace {
                     Err(error) => self.status = Some(error),
                 }
             }
-            PickerTarget::Hosts(hosts) => {
-                let host = match selected {
-                    Some(index) if !shift => Some(hosts[index].clone()),
+            PickerTarget::Hosts(choices) => {
+                let host = match selected.map(|index| choices[index].clone()) {
+                    Some(super::remote::RemoteChoice::Vault(vault)) if !shift => return self.reopen_remote(vault, cx),
+                    Some(super::remote::RemoteChoice::Host(host)) if !shift => Some(host),
                     _ => super::remote::parse_host(&query),
                 };
                 match host {
@@ -387,7 +388,7 @@ impl Workspace {
             (PickerTarget::Commands(_), _) => "Enter to run, Esc to close".to_string(),
             (PickerTarget::Templates(_), _) => "Enter to insert at the cursor, Esc to close".to_string(),
             (PickerTarget::Folders { .. }, _) => "Enter to move the note there, Esc to close".to_string(),
-            (PickerTarget::Hosts(_), _) => "Enter to connect, Shift+Enter to connect to what is typed, Esc to close".to_string(),
+            (PickerTarget::Hosts(_), _) => "Enter to open the vault or connect to the host, Shift+Enter to connect to what is typed, Esc to close".to_string(),
             (PickerTarget::RemoteFolders { .. }, _) => {
                 "Enter to open or go into a folder, Shift+Enter to open the path typed, Esc to close".to_string()
             }
