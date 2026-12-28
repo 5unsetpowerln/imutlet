@@ -903,6 +903,11 @@ impl Workspace {
                     .text_size(px(12.5))
                     .bg(color(if active { theme::BACKGROUND } else { theme::PANEL }))
                     .text_color(color(if active && focused { theme::TEXT } else { theme::MUTED }))
+                    // The tab typing goes to has a thin line of the accent colour on top.
+                    .relative()
+                    .when(active && focused, |tab| {
+                        tab.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(theme::faded(theme::ACCENT, 0xcc)))
+                    })
                     .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(tab.title()))
                     .child(
                         div()
