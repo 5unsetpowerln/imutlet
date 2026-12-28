@@ -283,9 +283,11 @@ fn search_note(path: &str, text: &str, tags: &[String], terms: &[Term]) -> Optio
         let at = matches[index].start;
         let line_start = text[..at].rfind('\n').map_or(0, |found| found + 1);
         let line_end = text[at..].find('\n').map_or(text.len(), |found| at + found);
+        // The hits that start on the line; a pattern may match past its end (as "\s"
+        // matches the line break), shown up to the end of the line.
         let same_line: Vec<Range<usize>> =
-            matches[index..].iter().take_while(|range| range.end <= line_end).cloned().collect();
-        index += same_line.len().max(1);
+            matches[index..].iter().take_while(|range| range.start <= line_end).map(|range| range.start..range.end.min(line_end)).collect();
+        index += same_line.len();
         lines.push(line_match(text, line_start..line_end, &same_line));
     }
     Some(NoteMatch { path: path.to_string(), lines, count })
@@ -417,6 +419,9 @@ mod tests {
     #[test]
     fn finds_regular_expressions_lines_and_tasks() {
         assert_eq!(hits("Our Plans here\nnothing", "/pl[a-z]+s/"), Some(vec!["Our Plans here".to_string()]));
+        // Matches that run past the end of their line are shown on the line they start.
+        assert_eq!(hits("# Title\nSome text", "/\\w+\\s\\w+/"), Some(vec!["# Title".to_string()]));
+        assert_eq!(hits("ab\ncd", "/\\s/"), Some(vec!["ab".to_string()]));
         assert_eq!(hits("alpha\nbeta", "line:(alpha beta)"), None);
         assert_eq!(hits("alpha and beta\nbeta", "line:(alpha beta)"), Some(vec!["alpha and beta".to_string()]));
         let tasks = "- [ ] buy milk\n- [x] buy bread\nmilk plain";
