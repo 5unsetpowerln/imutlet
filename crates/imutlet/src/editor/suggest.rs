@@ -100,10 +100,20 @@ impl Editor {
         cx.notify();
     }
 
-    /// The list under the query, placed by the last layout.
+    /// Takes where the query starts from the layout just made, and draws again when
+    /// it moved, so that the list follows it.
+    pub(super) fn place_suggestions(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.suggestions.as_ref().and_then(|suggestions| self.bounds_for_offsets(suggestions.range.start..suggestions.range.start));
+        if anchor != self.suggestion_anchor {
+            self.suggestion_anchor = anchor;
+            cx.notify();
+        }
+    }
+
+    /// The list under the query, placed where the last layout put the query.
     pub(super) fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let suggestions = self.suggestions.as_ref().filter(|_| self.suggestions_live())?;
-        let anchor = self.bounds_for_offsets(suggestions.range.start..suggestions.range.start)?;
+        let anchor = self.suggestion_anchor?;
         let first = suggestions.selected.saturating_sub(SHOWN - 1);
         let rows: Vec<_> = suggestions
             .items

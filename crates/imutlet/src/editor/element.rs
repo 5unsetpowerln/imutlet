@@ -194,6 +194,8 @@ impl LineLayout {
 }
 
 pub(super) struct Layout {
+    /// The version of the text it was made from: it says nothing about another.
+    pub version: u64,
     pub bounds: Bounds<Pixels>,
     pub text_left: Pixels,
     pub text_width: Pixels,
@@ -507,7 +509,8 @@ impl Editor {
         }
 
         let title = title.map(|(shaped, line_height, _)| (shaped, point(text_left, bounds.top() + px(PADDING_Y) - self.scroll_y), line_height));
-        Rc::new(Layout { bounds, text_left, text_width, lines, selection: selection_rects, marks: mark_rects, cursor, title })
+        let version = self.document.version();
+        Rc::new(Layout { version, bounds, text_left, text_width, lines, selection: selection_rects, marks: mark_rects, cursor, title })
     }
 
     fn layout_row(
@@ -817,10 +820,16 @@ impl Editor {
             .collect()
     }
 
-    /// What lies under a point, in window coordinates, according to the last layout.
+    /// The last layout, if it was made from the text as it is now. Between an edit
+    /// and the next frame, which an input method asks where its text is in, the last
+    /// layout holds rows and offsets of the old text.
+    fn current_layout(&self) -> Option<&Rc<Layout>> {
+        self.last_layout.as_ref().filter(|layout| layout.version == self.document.version())
+    }
+
     /// The row whose fold arrow is at `position`.
     pub(super) fn fold_arrow_at(&self, position: Point<Pixels>) -> Option<usize> {
-        let layout = self.last_layout.as_ref()?;
+        let layout = self.current_layout()?;
         let left = layout.text_left - px(FOLD_ARROW_LEFT + 4.);
         if position.x < left || position.x > layout.text_left - px(2.) {
             return None;
@@ -828,8 +837,9 @@ impl Editor {
         layout.lines.iter().find(|line| line.fold.is_some() && line.top <= position.y && position.y < line.bottom).map(|line| line.row)
     }
 
+    /// What lies under a point, in window coordinates, according to the last layout.
     pub(super) fn hit(&self, position: Point<Pixels>) -> Option<Hit> {
-        let layout = self.last_layout.as_ref()?;
+        let layout = self.current_layout()?;
         let line = layout
             .lines
             .iter()
@@ -869,7 +879,7 @@ impl Editor {
 
     /// Where a source range is drawn, in window coordinates, if its row is in view.
     pub(super) fn bounds_for_offsets(&self, range: Range<usize>) -> Option<Bounds<Pixels>> {
-        let layout = self.last_layout.as_ref()?;
+        let layout = self.current_layout()?;
         let buffer = self.document.buffer();
         let row = buffer.row_for_offset(range.start);
         let line = layout.lines.iter().find(|line| line.row == row)?;
@@ -893,7 +903,7 @@ impl Editor {
     /// when that line is in the last layout. Rows have padding (headings) and images
     /// under them, so it steps through the visual lines themselves, not by pixels.
     pub(super) fn vertical_target(&self, offset: usize, lines: f32, goal_x: Pixels) -> Option<usize> {
-        let layout = self.last_layout.as_ref()?;
+        let layout = self.current_layout()?;
         let cursor = self.bounds_for_offsets(offset..offset)?;
         let row = self.document.buffer().row_for_offset(offset);
         // The visual lines in view, top to bottom, by the row and the middle of each.
@@ -987,6 +997,7 @@ impl Element for EditorElement {
         self.editor.update(cx, |editor, cx| {
             let layout = editor.layout(bounds, window, cx);
             editor.last_layout = Some(layout.clone());
+            editor.place_suggestions(cx);
             layout
         })
     }

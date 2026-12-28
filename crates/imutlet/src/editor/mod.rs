@@ -253,6 +253,9 @@ pub struct Editor {
     /// Ranges painted behind the text, as the find bar's matches.
     marks: Vec<Range<usize>>,
     suggestions: Option<Suggestions>,
+    /// Where the suggestions' query starts on screen, taken from the last layout
+    /// while it was current, for render, which runs before the next layout.
+    suggestion_anchor: Option<Bounds<Pixels>>,
     /// Reading view: everything rendered, no caret, no edits but checkboxes.
     reading: bool,
     /// The note's name, shown as a title above its first line.
@@ -295,6 +298,7 @@ impl Editor {
             wanted_images: Vec::new(),
             marks: Vec::new(),
             suggestions: None,
+            suggestion_anchor: None,
             reading: false,
         }
     }
@@ -313,6 +317,9 @@ impl Editor {
     pub fn reset(&mut self, text: &str, keep_position: bool, cx: &mut Context<Self>) {
         let selection = self.document.selection();
         self.document = Document::new(text);
+        // The new document counts versions from the start, so the last layout, of
+        // the old text, could pass for one of the new.
+        self.last_layout = None;
         if keep_position {
             let buffer = self.document.buffer();
             let clip = |offset: usize| buffer.clip(offset.min(buffer.len()));
@@ -1096,5 +1103,79 @@ mod tests {
             assert_eq!(editor.marked_text_range(window, cx), None);
             assert_eq!(editor.text(), format!("\u{1f600}{NIHO}"));
         });
+    }
+
+    /// What an input method does on a real platform, where no frame is drawn between
+    /// setting the composed text and asking where it is: both in one update. Returns
+    /// the answer then, and the answer once the next frame is drawn.
+    fn compose_then_ask(
+        text: &str,
+        cursor: usize,
+        steps: &[&str],
+        cx: &mut TestAppContext,
+    ) -> (Option<Bounds<Pixels>>, Option<Bounds<Pixels>>) {
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(text, cx));
+        editor.update(cx, |editor, _| editor.document.set_selection(Selection::cursor(cursor)));
+        let (last, earlier) = steps.split_last().expect("a step at least");
+        for step in earlier {
+            cx.run_until_parked();
+            let length: usize = step.chars().map(char::len_utf16).sum();
+            editor.update_in(cx, |editor, window, cx| editor.replace_and_mark_text_in_range(None, step, Some(length..length), window, cx));
+        }
+        cx.run_until_parked();
+        let ask = |editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>| {
+            let bounds = editor.last_layout.as_ref().expect("drawn").bounds;
+            let marked = editor.marked_text_range(window, cx);
+            let selection = editor.selected_text_range(true, window, cx).expect("a selection");
+            gpui::PlatformInputHandler::compute_ime_candidate_bounds(marked, &selection, |range| editor.bounds_for_range(range, bounds, window, cx))
+        };
+        let before = editor.update_in(cx, |editor, window, cx| {
+            let length: usize = last.chars().map(char::len_utf16).sum();
+            editor.replace_and_mark_text_in_range(None, last, Some(length..length), window, cx);
+            ask(editor, window, cx)
+        });
+        cx.run_until_parked();
+        let after = editor.update_in(cx, |editor, window, cx| ask(editor, window, cx));
+        (before, after)
+    }
+
+    #[gpui::test]
+    fn input_method_asks_where_its_text_is_before_the_frame(cx: &mut TestAppContext) {
+        // Composing before text whose characters do not line up with the composed
+        // ones, and converting to a candidate of another length at a line's end.
+        let cases: [(&str, usize, &[&str]); 6] = [
+            ("\u{65e5}\u{672c}", 0, &["n"]),
+            ("a\u{65e5}\u{672c}", 0, &["\u{ff4b}"]),
+            ("12\u{6708}", 0, &["\u{ff4b}"]),
+            ("\u{1f600}", 0, &["\u{304b}"]),
+            ("Note: ", 6, &["\u{3048}\u{304c}\u{304a}", "\u{1f600}"]),
+            ("", 0, &["\u{3042}\u{3044}", "ai"]),
+        ];
+        for (text, cursor, steps) in cases {
+            let (_, after) = compose_then_ask(text, cursor, steps, cx);
+            assert!(after.is_some(), "the next frame tells where the text is: {text:?} {steps:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn moving_down_right_after_an_edit_goes_by_rows(cx: &mut TestAppContext) {
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new("\u{65e5}\u{672c}\nx", cx));
+        cx.run_until_parked();
+        let head = editor.update_in(cx, |editor, window, cx| {
+            editor.replace_text_in_range(None, "a", window, cx);
+            editor.vertical(1., false, window, cx);
+            editor.document.selection().head
+        });
+        assert_eq!(editor.read_with(cx, |editor, _| editor.document.buffer().row_for_offset(head)), 1);
+
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new("a\nb\nc", cx));
+        cx.run_until_parked();
+        let head = editor.update_in(cx, |editor, window, cx| {
+            let end = editor.text().len();
+            editor.edit(0..end, "", EditKind::Deleting, window, cx);
+            editor.vertical(1., false, window, cx);
+            editor.document.selection().head
+        });
+        assert_eq!(head, 0);
     }
 }
