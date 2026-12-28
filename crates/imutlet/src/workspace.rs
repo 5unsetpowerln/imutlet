@@ -714,7 +714,7 @@ impl Workspace {
                     this.drop_into(entry, &dir, cx)
                 }))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    let open_in = if event.modifiers().secondary(cx) { OpenIn::NewTab } else { OpenIn::Current };
+                    let open_in = if event.modifiers().secondary(cx) { OpenIn::NewTab } else { OpenIn::OwnTab };
                     this.activate(&path, is_dir, open_in, window, cx)
                 }))
                 .on_mouse_down(MouseButton::Middle, {

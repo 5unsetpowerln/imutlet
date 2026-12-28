@@ -112,6 +112,9 @@ pub(super) fn heading_offset(text: &str, wanted: &str) -> Option<usize> {
 pub(super) enum OpenIn {
     Current,
     NewTab,
+    /// A tab of its own: the focused pane's tab already showing it, the active tab
+    /// while it is empty, or else a new one.
+    OwnTab,
 }
 
 /// Words: runs of letters, with each CJK character a word.
@@ -249,6 +252,21 @@ impl Workspace {
 
     /// Opens a note in the focused pane, in its active tab or a new one.
     pub(super) fn open(&mut self, path: String, open_in: OpenIn, window: &mut Window, cx: &mut Context<Self>) {
+        let open_in = match open_in {
+            OpenIn::OwnTab => {
+                let pane = &self.panes[self.pane];
+                let showing = |tab: &Tab| tab.path().or(tab.opening.as_deref()) == Some(path.as_str());
+                if let Some(index) = pane.tabs.iter().position(showing) {
+                    self.panes[self.pane].active = index;
+                    self.refocus = true;
+                    cx.notify();
+                    return;
+                }
+                let empty = self.active_tab().is_some_and(|tab| tab.path().is_none() && tab.opening.is_none());
+                if empty { OpenIn::Current } else { OpenIn::NewTab }
+            }
+            open_in => open_in,
+        };
         let id = match (open_in, self.active_tab()) {
             (OpenIn::Current, Some(tab)) => tab.id,
             _ => self.add_tab(window, cx),
