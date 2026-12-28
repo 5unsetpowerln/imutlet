@@ -1,10 +1,28 @@
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::{Fs, LocalFs, Message, PROTOCOL_VERSION, Request, Response, read_message, write_message};
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Serves the vault at `root` on stdin and stdout until the client goes away: what
+/// `imutlet --server ROOT` does on the remote machine. A root starting with `~/` is
+/// taken relative to $HOME, as the client sends it unexpanded.
+pub fn serve_root(root: &str) -> Result<(), String> {
+    let fs = LocalFs::new(expand_home(root)).map_err(|error| error.to_string())?;
+    serve(fs, io::stdin(), io::stdout()).map_err(|error| error.to_string())
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    match path.strip_prefix('~') {
+        Some("") => home().unwrap_or_else(|| PathBuf::from(path)),
+        Some(rest) if rest.starts_with('/') => home().map_or_else(|| PathBuf::from(path), |home| home.join(&rest[1..])),
+        _ => PathBuf::from(path),
+    }
+}
 
 /// Serves a vault to one client until its input ends. Each request is handled on a
 /// thread of its own, so a large read does not hold up a listing; responses carry

@@ -112,6 +112,25 @@ fn main() {
     if let Some(code) = askpass::run_if_asked() {
         std::process::exit(code);
     }
+    // Run by another imutlet over ssh to serve a vault of this machine on stdin and
+    // stdout: no window either.
+    let mut words = std::env::args().skip(1);
+    if words.next().as_deref() == Some("--server") {
+        let code = match (words.next(), words.next()) {
+            (Some(root), None) => match imutlet_remote::serve_root(&root) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("imutlet: {error}");
+                    1
+                }
+            },
+            _ => {
+                eprintln!("usage: imutlet --server PATH");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {

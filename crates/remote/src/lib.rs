@@ -14,10 +14,10 @@ mod server;
 mod ssh;
 
 pub use client::{Client, RemoteFs};
-pub use ssh::{Askpass, SshOptions, SshTarget, connect as connect_ssh, local_platform, shell_quote};
+pub use ssh::{Askpass, SshOptions, SshTarget, connect as connect_ssh, shell_quote};
 pub use fs::{ChangeHandler, Entry, Error, FileData, Fs, LocalFs, Result, check_path};
 pub use proto::{Message, Request, Response, read_message, write_message};
-pub use server::serve;
+pub use server::{serve, serve_root};
 
 /// Bumped whenever the messages change, so a client and a server of different
 /// versions refuse each other instead of misreading.

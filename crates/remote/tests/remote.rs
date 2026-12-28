@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -97,39 +96,6 @@ fn client_and_server_over_pipes() {
     assert_eq!(remote.list("daily").unwrap()[0].name, "today.md");
     assert!(matches!(remote.read("missing.md"), Err(Error::NotFound(_))));
     assert!(matches!(remote.write("x.md", b"", Some(1)), Err(Error::Conflict { .. })));
-}
-
-#[test]
-fn server_binary_as_a_child_process_reports_changes() {
-    let dir = TempDir::new("child");
-    std::fs::write(dir.0.join("existing.md"), "hello").unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_imutlet-server"));
-    command.args(["serve", "--root"]).arg(&dir.0);
-    let remote = RemoteFs::new(Client::spawn(command).unwrap(), "child").unwrap();
-    assert_eq!(remote.read("existing.md").unwrap().bytes, b"hello");
-
-    let (sender, receiver) = mpsc::channel();
-    let sender = std::sync::Mutex::new(sender);
-    remote.watch(Box::new(move |paths| {
-        let _ = sender.lock().unwrap().send(paths);
-    }))
-    .unwrap();
-    std::fs::write(dir.0.join("changed.md"), "new").unwrap();
-    let changed = (0..50)
-        .filter_map(|_| receiver.recv_timeout(Duration::from_millis(100)).ok())
-        .any(|paths| paths.iter().any(|path| path == "changed.md"));
-    assert!(changed, "no change notification for changed.md");
-}
-
-#[test]
-fn a_server_that_cannot_start_explains_why() {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_imutlet-server"));
-    command.args(["serve", "--root", "/nonexistent/imutlet/vault"]);
-    let error = RemoteFs::new(Client::spawn(command).unwrap(), "child").err().unwrap();
-    let Error::Disconnected(reason) = error else {
-        panic!("expected a disconnection, got {error:?}");
-    };
-    assert!(reason.contains("does not exist") || reason.contains("No such file"), "{reason}");
 }
 
 #[test]

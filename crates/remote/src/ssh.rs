@@ -8,9 +8,8 @@
 //! the askpass program given in the options; without one, ssh runs with BatchMode and
 //! only keys, an agent and `~/.ssh/config` can authenticate.
 
-use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::{Client, Error, RemoteFs, Result};
@@ -83,12 +82,6 @@ pub struct SshOptions {
     pub askpass: Option<Askpass>,
     /// More arguments for every ssh command, such as `-i KEY` or `-F CONFIG`.
     pub extra_args: Vec<String>,
-    /// The server binary to upload to a machine like this one. By default,
-    /// `imutlet-server` next to the running executable.
-    pub server_binary: Option<PathBuf>,
-    /// Where servers for other machines are, as `imutlet-server-<rust target>` (see
-    /// `server_target`). By default, the folder of the running executable.
-    pub server_dir: Option<PathBuf>,
 }
 
 /// Quotes a word for a POSIX shell.
@@ -100,21 +93,6 @@ pub fn shell_quote(word: &str) -> String {
         }
     }
     format!("'{}'", word.replace('\'', "'\\''"))
-}
-
-/// This machine as `uname -sm` prints it, to compare with the remote machine.
-pub fn local_platform() -> String {
-    let os = match std::env::consts::OS {
-        "linux" => "Linux",
-        "macos" => "Darwin",
-        "freebsd" => "FreeBSD",
-        other => other,
-    };
-    let arch = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "arm64",
-        (_, arch) => arch,
-    };
-    format!("{os} {arch}")
 }
 
 fn ssh_command(target: &SshTarget, options: &SshOptions, remote_command: &str) -> Command {
@@ -182,113 +160,28 @@ fn run(target: &SshTarget, options: &SshOptions, remote_command: &str, input: Op
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The file name of a server binary: its version and a hash of its bytes, so a
-/// rebuilt server never runs as a stale copy.
-fn server_name(binary: &[u8]) -> String {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(binary);
-    format!("imutlet-server-{}-{:016x}", env!("CARGO_PKG_VERSION"), hasher.finish())
-}
+/// Finds imutlet on the remote machine: on its PATH, or where `cargo install` and
+/// other installers put it, which the PATH of a non-interactive ssh session often
+/// leaves out.
+const FIND_IMUTLET: &str = "command -v imutlet || for f in \"$HOME/.cargo/bin/imutlet\" \"$HOME/.local/bin/imutlet\"; do if [ -x \"$f\" ]; then echo \"$f\"; break; fi; done";
 
-/// The Rust target to build a server for a machine with, from its `uname -sm`.
-/// Linux servers are linked statically against musl, so that they run whatever C
-/// library, and whatever version of it, the machine has.
-pub fn server_target(platform: &str) -> Option<&'static str> {
-    Some(match platform.trim() {
-        "Linux x86_64" => "x86_64-unknown-linux-musl",
-        "Linux aarch64" | "Linux arm64" => "aarch64-unknown-linux-musl",
-        "Linux armv7l" => "armv7-unknown-linux-musleabihf",
-        "Darwin arm64" => "aarch64-apple-darwin",
-        "Darwin x86_64" => "x86_64-apple-darwin",
-        "FreeBSD amd64" => "x86_64-unknown-freebsd",
-        _ => return None,
-    })
-}
-
-/// The server binaries that may run on a machine of `platform`, best first: the one
-/// given for a machine like this one, one built for that platform, and the server this
-/// app was built with (which needs the C library it was linked against).
-fn server_candidates(platform: &str, options: &SshOptions, exe_dir: Option<&Path>) -> Vec<PathBuf> {
-    let same = platform.trim() == local_platform();
-    let dir = options.server_dir.as_deref().or(exe_dir);
-    let mut candidates = Vec::new();
-    if same && let Some(path) = &options.server_binary {
-        candidates.push(path.clone());
-    }
-    if let (Some(dir), Some(target)) = (dir, server_target(platform)) {
-        candidates.push(dir.join(format!("imutlet-server-{target}")));
-    }
-    if same && options.server_binary.is_none() && let Some(dir) = exe_dir {
-        candidates.push(dir.join(format!("imutlet-server{}", std::env::consts::EXE_SUFFIX)));
-    }
-    candidates
-}
-
-/// What the remote machine says about a server at `path`: None when there is none,
-/// otherwise whether it ran (its `--version`, or why it did not run).
-fn probe(target: &SshTarget, options: &SshOptions, path: &str) -> Result<Option<std::result::Result<String, String>>> {
+/// The path of imutlet on the remote machine, which serves the vault there.
+fn find_imutlet(target: &SshTarget, options: &SshOptions) -> Result<String> {
     // sh, not the login shell, which may be fish.
-    let script = format!("test -x {path} || {{ echo absent; exit 0; }}; {path} --version 2>&1 || echo {CANNOT_RUN}");
-    let answer = run(target, options, &format!("sh -c {}", shell_quote(&script)), None)?;
-    let answer = answer.trim();
-    Ok(if answer == "absent" {
-        None
-    } else if let Some(reason) = answer.strip_suffix(CANNOT_RUN) {
-        Some(Err(reason.trim().to_string()))
-    } else {
-        Some(Ok(answer.to_string()))
-    })
+    let found = run(target, options, &format!("sh -c {}", shell_quote(FIND_IMUTLET)), None)?;
+    match found.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(path) => Ok(path.to_string()),
+        None => Err(Error::Disconnected(format!(
+            "{} has no imutlet. Install imutlet there as here, on its PATH or in ~/.cargo/bin or ~/.local/bin: this app runs `imutlet --server` on it",
+            target.label()
+        ))),
+    }
 }
 
-const CANNOT_RUN: &str = "imutlet-server-cannot-run";
-
-/// Makes sure the remote machine has a server that runs there and returns its path.
-fn ensure_server(target: &SshTarget, options: &SshOptions) -> Result<String> {
-    let platform = run(target, options, "uname -sm", None)?.trim().to_string();
-    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let mut tried = Vec::new();
-    for candidate in server_candidates(&platform, options, exe_dir.as_deref()) {
-        let Ok(binary) = std::fs::read(&candidate) else {
-            continue;
-        };
-        let path = format!(".imutlet/server/{}", server_name(&binary));
-        let mut answer = probe(target, options, &path)?;
-        if answer.is_none() {
-            let install = format!(
-                "mkdir -p .imutlet/server && cat > {path}.tmp && chmod 755 {path}.tmp && mv {path}.tmp {path}"
-            );
-            run(target, options, &install, Some(&binary))?;
-            answer = probe(target, options, &path)?;
-            // Servers uploaded before this one are no longer used by this app.
-            let clean = format!("for f in .imutlet/server/imutlet-server-*; do [ \"$f\" = {path} ] || rm -f \"$f\"; done");
-            run(target, options, &format!("sh -c {}", shell_quote(&clean)), None)?;
-        }
-        match answer {
-            Some(Ok(_)) => return Ok(path),
-            Some(Err(reason)) => tried.push(format!("{} does not run there: {reason}", candidate.display())),
-            None => tried.push(format!("{} could not be uploaded", candidate.display())),
-        }
-    }
-    // No binary of ours runs there: use one installed there by hand.
-    let found = run(target, options, "command -v imutlet-server || true", None)?;
-    let found = found.trim();
-    if !found.is_empty() {
-        return Ok(found.to_string());
-    }
-    let build = match server_target(&platform) {
-        Some(rust_target) => format!(
-            "build one with scripts/build-servers.sh {rust_target} and put imutlet-server-{rust_target} next to this app"
-        ),
-        None => "build imutlet-server there".to_string(),
-    };
-    tried.insert(0, format!("{} ({platform}) has no imutlet-server that runs", target.label()));
-    Err(Error::Disconnected(format!("{}. To fix it, {build}, or install imutlet-server on its PATH", tried.join("; "))))
-}
-
-/// Connects to a vault over ssh.
+/// Connects to a vault over ssh, serving it with `imutlet --server` on the remote machine.
 pub fn connect(target: &SshTarget, options: &SshOptions) -> Result<RemoteFs> {
-    let server = ensure_server(target, options)?;
-    let command = format!("{} serve --root {}", shell_quote(&server), shell_quote(&target.path));
+    let imutlet = find_imutlet(target, options)?;
+    let command = format!("{} --server {}", shell_quote(&imutlet), shell_quote(&target.path));
     let client = Client::spawn(ssh_command(target, options, &command))?;
     RemoteFs::new(client, &target.label())
 }
@@ -296,33 +189,6 @@ pub fn connect(target: &SshTarget, options: &SshOptions) -> Result<RemoteFs> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn maps_platforms_to_server_targets() {
-        assert_eq!(server_target("Linux x86_64\n"), Some("x86_64-unknown-linux-musl"));
-        assert_eq!(server_target("Linux aarch64"), Some("aarch64-unknown-linux-musl"));
-        assert_eq!(server_target("Darwin arm64"), Some("aarch64-apple-darwin"));
-        assert_eq!(server_target("Plan9 mips"), None);
-    }
-
-    #[test]
-    fn orders_server_candidates() {
-        let exe = Path::new("/app");
-        let options = SshOptions::default();
-        let other = server_candidates("Linux aarch64", &options, Some(exe));
-        assert_eq!(other, [PathBuf::from("/app/imutlet-server-aarch64-unknown-linux-musl")]);
-
-        let here = local_platform();
-        let same = server_candidates(&here, &options, Some(exe));
-        assert_eq!(same.last(), Some(&exe.join(format!("imutlet-server{}", std::env::consts::EXE_SUFFIX))));
-        if let Some(target) = server_target(&here) {
-            assert_eq!(same[0], exe.join(format!("imutlet-server-{target}")));
-        }
-
-        let given = SshOptions { server_binary: Some("/built/imutlet-server".into()), ..Default::default() };
-        assert_eq!(server_candidates(&here, &given, Some(exe))[0], PathBuf::from("/built/imutlet-server"));
-        assert!(!server_candidates("Linux aarch64", &given, Some(exe)).contains(&PathBuf::from("/built/imutlet-server")));
-    }
 
     #[test]
     fn parses_targets() {
@@ -345,20 +211,5 @@ mod tests {
         assert_eq!(shell_quote("~/my notes"), "'~/my notes'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote(""), "''");
-    }
-
-    #[test]
-    fn names_the_local_platform_like_uname() {
-        let platform = local_platform();
-        assert_eq!(platform.split(' ').count(), 2, "{platform}");
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            assert_eq!(platform, "Linux x86_64");
-        }
-    }
-
-    #[test]
-    fn server_names_change_with_the_binary() {
-        assert_ne!(server_name(b"one"), server_name(b"two"));
-        assert_eq!(server_name(b"one"), server_name(b"one"));
     }
 }
