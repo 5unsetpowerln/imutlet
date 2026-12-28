@@ -88,6 +88,13 @@ pub(super) fn moment_to_chrono(format: &str) -> String {
     out
 }
 
+/// The name of the daily note of a day, in the vault's Moment.js format. The day
+/// comes with the time it is, for the time letters a format may hold: a date alone
+/// has no time to write, and formatting it with them fails.
+pub(super) fn daily_name(format: &str, day: chrono::DateTime<Local>) -> String {
+    day.format(&moment_to_chrono(format)).to_string()
+}
+
 /// A template's text with {{title}}, {{date}}, {{time}}, {{date:FORMAT}} and
 /// {{time:FORMAT}} filled in.
 pub(super) fn fill_template(template: &str, title: &str, now: chrono::DateTime<Local>) -> String {
@@ -153,9 +160,8 @@ impl Workspace {
 
     /// Opens the daily note `days` from today, made from the daily template when new.
     pub(super) fn open_daily(&mut self, days: i64, cx: &mut Context<Self>) {
-        let today: NaiveDate = Local::now().date_naive() + Duration::days(days);
         let settings = &self.vault_settings;
-        let name = today.format(&moment_to_chrono(&settings.daily_format)).to_string();
+        let name = daily_name(&settings.daily_format, Local::now() + Duration::days(days));
         let path = join(settings.daily_folder.trim_matches('/'), &format!("{name}.md"));
         let file_name = path.rsplit('/').next().unwrap_or(&path).to_string();
         if self.index.get(&file_name).is_some_and(|paths| paths.contains(&path)) {
@@ -267,6 +273,15 @@ mod tests {
         assert_eq!(moment_to_chrono("YYYY-MM-DD"), "%Y-%m-%d");
         assert_eq!(moment_to_chrono("dddd, MMMM D YYYY [at] HH:mm"), "%A, %B %-d %Y at %H:%M");
         assert_eq!(moment_to_chrono("YYYY/MM/[Week] ss%"), "%Y/%m/Week %S%%");
+    }
+
+    #[test]
+    fn names_daily_notes_with_time_letters_too() {
+        let day = Local.with_ymd_and_hms(2026, 12, 28, 9, 5, 0).unwrap();
+        assert_eq!(daily_name("YYYY-MM-DD", day), "2026-12-28");
+        assert_eq!(daily_name("YYYYMMDDHHmm", day), "202612280905");
+        // Letters outside brackets are tokens, as "D" and "a" in "Daily".
+        assert_eq!(daily_name("Daily YYYY-MM-DD", day), "28amily 2026-12-28");
     }
 
     #[test]
