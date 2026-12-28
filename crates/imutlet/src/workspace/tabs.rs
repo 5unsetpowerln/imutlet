@@ -869,7 +869,6 @@ impl Workspace {
             .map(|(index, tab)| {
                 let active = index == pane.active;
                 let id = tab.id;
-                let unsaved = tab.unsaved(cx);
                 div()
                     .id(("tab", id))
                     .flex()
@@ -895,7 +894,7 @@ impl Workspace {
                             .justify_center()
                             .rounded(px(3.))
                             .hover(|style| style.bg(color(theme::BORDER)))
-                            .child(if unsaved { "\u{25cf}" } else { "\u{00d7}" })
+                            .child("\u{00d7}")
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(id, window, cx);
