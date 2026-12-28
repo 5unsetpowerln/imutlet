@@ -8,6 +8,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 
 use super::Workspace;
+use super::files::DraggedEntry;
 use super::resize::NoPreview;
 use super::tabs::Pane;
 use crate::theme::{self, color};
@@ -400,8 +401,38 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The places over a pane's note to drop a dragged tab on, lit while it is over
-    /// them.
+    /// Opens a file dragged from the file tree in a new pane on one side of `target`,
+    /// or, in the middle, in a tab of its own in `target`.
+    fn split_with_entry(&mut self, entry: &DraggedEntry, target: usize, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        let path = entry.path.clone();
+        if !self.is_file(&path) || !(path.ends_with(".md") || super::viewable(&path)) || target >= self.panes.len() {
+            self.status = Some(format!("{} cannot be opened in a pane.", entry.name));
+            cx.notify();
+            return;
+        }
+        let (vertical, before) = match side {
+            Side::Left => (false, true),
+            Side::Right => (false, false),
+            Side::Top => (true, true),
+            Side::Bottom => (true, false),
+            Side::Middle => {
+                self.pane = target;
+                return self.open(path, super::tabs::OpenIn::OwnTab, window, cx);
+            }
+        };
+        let tab = self.make_tab(window, cx);
+        let id = tab.id;
+        let new = self.panes.len();
+        self.panes.push(Pane { tabs: vec![tab], active: 0 });
+        self.pane_tree.split(target, new, vertical, before);
+        self.pane = new;
+        self.refocus = true;
+        self.load(id, path, true, cx);
+        cx.notify();
+    }
+
+    /// The places over a pane's note to drop a dragged tab or file on, lit while it is
+    /// over them.
     pub(super) fn drop_zones(&self, pane: usize, cx: &mut Context<Self>) -> Vec<impl IntoElement + use<>> {
         [Side::Left, Side::Right, Side::Top, Side::Bottom, Side::Middle]
             .into_iter()
@@ -415,7 +446,11 @@ impl Workspace {
                     Side::Middle => zone.top(relative(0.25)).bottom(relative(0.25)).left(relative(0.25)).right(relative(0.25)),
                 };
                 zone.drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::faded(theme::ACCENT, 0x30)))
+                    .drag_over::<DraggedEntry>(|style, _, _, _| style.bg(theme::faded(theme::ACCENT, 0x30)))
                     .on_drop(cx.listener(move |this, tab: &DraggedTab, _, cx| this.split_with_tab(tab.id, pane, side, cx)))
+                    .on_drop(cx.listener(move |this, entry: &DraggedEntry, window, cx| {
+                        this.split_with_entry(entry, pane, side, window, cx)
+                    }))
             })
             .collect()
     }

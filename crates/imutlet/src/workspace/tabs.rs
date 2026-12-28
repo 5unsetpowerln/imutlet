@@ -9,7 +9,7 @@ use gpui::{
 use imutlet_remote::Error;
 
 use super::links::with_extension;
-use super::files::{DragPreview, DraggedEntry};
+use super::files::DragPreview;
 use super::split::DraggedTab;
 use super::{AUTOSAVE_DELAY, PRIMARY, Workspace, conflict_message, image_state, join, normalize, parent, timestamp};
 use crate::editor::{Editor, EditorEvent, ImageState};
@@ -571,30 +571,6 @@ impl Workspace {
         self.tab(id).and_then(Tab::path).map_or("", parent).to_string()
     }
 
-    /// Writes a link to a file dropped from the sidebar where it was dropped in the
-    /// note of tab `id`: [[name]] for a note, ![[name]] for an image, [[name]] with
-    /// its extension for any other file, and the path when the name is not unique.
-    fn drop_link(&mut self, id: usize, entry: &DraggedEntry, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.tab(id).filter(|tab| tab.note.is_some()).map(|tab| tab.editor.clone()) else {
-            return;
-        };
-        if !self.is_file(&entry.path) {
-            self.status = Some("Only files can be linked by dropping them; folders cannot.".into());
-            cx.notify();
-            return;
-        }
-        let unique = self.index.get(&entry.name).is_none_or(|paths| paths.len() == 1);
-        let written = if unique { entry.name.as_str() } else { entry.path.as_str() };
-        let extension = entry.name.rsplit_once('.').map(|(_, extension)| extension.to_lowercase());
-        let link = match extension.as_deref() {
-            Some("md") => format!("[[{}]]", written.strip_suffix(".md").unwrap_or(written)),
-            Some(_) if super::viewable(written) => format!("![[{written}]]"),
-            _ => format!("[[{written}]]"),
-        };
-        let position = window.mouse_position();
-        editor.update(cx, |editor, cx| editor.insert_at_point(position, &link, window, cx));
-    }
-
     /// Stores a pasted image next to the tab's note and embeds it where the cursor is.
     fn paste_image(&mut self, id: usize, image: &Image, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.tab(id).filter(|tab| tab.note.is_some()).map(|tab| tab.editor.clone()) else {
@@ -987,14 +963,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .children(tab.find.as_ref().map(|bar| self.render_find_bar(tab.id, bar, cx)))
-                .child({
-                    let id = tab.id;
-                    div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .on_drop(cx.listener(move |this, entry: &DraggedEntry, window, cx| this.drop_link(id, entry, window, cx)))
-                        .child(tab.editor.clone())
-                })
+                .child(div().flex_1().min_h(px(0.)).child(tab.editor.clone()))
                 .into_any_element();
         }
         let prompt = if self.fs.is_none() || tab.is_some_and(|tab| tab.opening.is_some()) {
