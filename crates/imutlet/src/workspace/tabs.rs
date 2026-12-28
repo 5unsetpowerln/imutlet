@@ -991,6 +991,43 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Where the active tab's note or file is in the vault: its folders, each of which
+    /// shows itself in the file tree when clicked, and its name.
+    fn render_path_bar(&self, pane_index: usize, tab: &Tab, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let path = tab.path()?.to_string();
+        let parts: Vec<&str> = path.split('/').collect();
+        let (name, folders) = parts.split_last()?;
+        let name = if tab.note.is_some() { name.strip_suffix(".md").unwrap_or(name) } else { name };
+        let separator = || div().px(px(6.)).text_color(theme::faded(theme::MUTED, 0x99)).child("\u{203a}");
+        let mut bar = div()
+            .id(("path-bar", pane_index))
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .h(px(26.))
+            .px(px(14.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(12.))
+            .text_color(color(theme::MUTED))
+            .bg(color(theme::BACKGROUND));
+        for (depth, folder) in folders.iter().enumerate() {
+            let dir = folders[..=depth].join("/");
+            bar = bar
+                .child(
+                    div()
+                        .id(("path-folder", pane_index * 1000 + depth))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(color(theme::TEXT)))
+                        .child(folder.to_string())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reveal_dir(&dir, cx))),
+                )
+                .child(separator());
+        }
+        Some(bar.child(div().overflow_hidden().text_ellipsis().text_color(color(theme::TEXT)).child(name.to_string())))
+    }
+
     /// A pane: its tab bar over its active tab.
     pub(super) fn render_pane(&self, index: usize, pane: &Pane, cx: &mut Context<Self>) -> gpui::Div {
         div()
@@ -1006,6 +1043,7 @@ impl Workspace {
                 }),
             )
             .child(self.render_tab_bar(index, pane, cx))
+            .children(pane.tabs.get(pane.active).and_then(|tab| self.render_path_bar(index, tab, cx)))
             .child(
                 div()
                     .relative()
