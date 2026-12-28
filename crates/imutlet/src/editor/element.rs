@@ -500,7 +500,8 @@ impl Editor {
         // A drawing shown as its picture puts the picture where its first row was.
         let drawing = self.drawing_at(row).filter(|_| !active);
         let pictured = drawing.filter(|state| matches!(state, ImageState::Ready { .. }));
-        let plain = LineInfo::default();
+        // The picture keeps the indent of the quote it is in.
+        let plain = LineInfo { quote_depth: info.quote_depth, ..LineInfo::default() };
         let shown = if pictured.is_some() { &plain } else { info };
         let mut style = row_style(shown, active && pictured.is_none());
         // Inline math drawn as pictures stands in the line as spaces as wide as each

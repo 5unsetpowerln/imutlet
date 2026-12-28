@@ -1,5 +1,5 @@
 use imutlet_markdown::{
-    Alignment, Analysis, BULLET, ImageSize, CalloutKind, CalloutLine, DisplayLine, LineKind, Style, TASK_DONE, TASK_OPEN, analyze,
+    Alignment, Analysis, BULLET, ImageSize, CalloutKind, CalloutLine, DisplayLine, DrawingKind, LineKind, Style, TASK_DONE, TASK_OPEN, analyze,
     display_line,
 };
 
@@ -222,4 +222,26 @@ fn embeds_can_ask_for_an_image_size() {
     assert_eq!(size("![x|100x50](a.png)"), Some(ImageSize { width: 100, height: Some(50) }));
     assert_eq!(size("![[a.png]]"), None);
     assert_eq!(size("![a photo](a.png)"), None);
+}
+
+#[test]
+fn display_math_is_drawn_in_quotes_and_across_blank_lines() {
+    let maths = |text: &str| -> Vec<(std::ops::RangeInclusive<usize>, String)> {
+        analyze(text)
+            .drawings
+            .into_iter()
+            .filter(|drawing| drawing.kind == DrawingKind::Math)
+            .map(|drawing| (drawing.rows, drawing.source))
+            .collect()
+    };
+    assert_eq!(maths("Text\n\n$$\nE = mc^2\n$$\n"), [(2..=4, "E = mc^2".to_string())]);
+    assert_eq!(maths("$$\na = b\n\nc = d\n$$\nafter\n"), [(0..=4, "a = b\n\nc = d".to_string())]);
+    assert_eq!(maths("> $$\n> E = mc^2\n> $$\n"), [(0..=2, "E = mc^2".to_string())]);
+    assert_eq!(maths("> $$\n> a\n>\n> b\n> $$\n"), [(0..=4, "a\n\nb".to_string())]);
+    assert_eq!(maths("> [!note] Title\n> $$\n> x^2\n> $$\n"), [(1..=3, "x^2".to_string())]);
+    assert_eq!(maths("> $$x^2$$\n"), [(0..=0, "x^2".to_string())]);
+    // Not math: $$ lines in code, a lone $$, and the end of math that began in a sentence.
+    assert!(maths("```\n$$\nx\n$$\n```\n").is_empty());
+    assert!(maths("$$\nno end\n").is_empty());
+    assert_eq!(maths("Text $$\nx\n$$\n\n$$\ny\n$$\n"), [(4..=6, "y".to_string())]);
 }

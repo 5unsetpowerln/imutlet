@@ -301,12 +301,31 @@ pub fn analyze(text: &str) -> Analysis {
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         analyzer.event(event, range);
     }
+    analyzer.broken_math();
     Analysis {
         lines: analyzer.lines,
         code_blocks: analyzer.code_blocks,
         drawings: analyzer.drawings,
         tables: analyzer.tables,
         frontmatter: analyzer.frontmatter,
+    }
+}
+
+/// How deep a line is quoted, and how many bytes its quote markers take.
+fn quote_prefix(line: &str) -> (u8, usize) {
+    let bytes = line.as_bytes();
+    let mut depth = 0;
+    let mut prefix = 0;
+    loop {
+        let spaces = bytes[prefix..].iter().take(3).take_while(|&&b| b == b' ').count();
+        if bytes.get(prefix + spaces) != Some(&b'>') {
+            return (depth, prefix);
+        }
+        depth += 1;
+        prefix += spaces + 1;
+        if bytes.get(prefix) == Some(&b' ') {
+            prefix += 1;
+        }
     }
 }
 
@@ -645,13 +664,67 @@ impl Analyzer<'_> {
         self.drawings.push(Drawing { kind, rows, source });
     }
 
-    /// Display math is drawn when nothing but space shares its lines.
+    /// Display math is drawn when nothing but space, and the markers of its quote,
+    /// shares its lines.
     fn display_math(&mut self, range: &Range<usize>, tex: &str) {
         let (first, last) = (self.row(range.start), self.last_row(range));
-        let before = &self.text[self.line_starts[first]..range.start];
+        let line_start = self.line_starts[first];
+        let prefix = quote_prefix(&self.text[self.line_range(first)]).1;
+        let before = self.text.get(line_start + prefix..range.start).unwrap_or("-");
         let after = &self.text[range.end..self.line_range(last).end];
-        if before.trim().is_empty() && after.trim().is_empty() && !tex.trim().is_empty() {
-            self.drawing(DrawingKind::Math, first..=last, tex.trim().to_string());
+        if !before.trim().is_empty() || !after.trim().is_empty() || tex.trim().is_empty() {
+            return;
+        }
+        // In a quote, the math's lines after the first still hold the quote's markers.
+        let source = if self.lines[first].quote_depth > 0 {
+            let inner = &self.text[range.clone()];
+            let inner = inner.strip_prefix("$$").and_then(|inner| inner.strip_suffix("$$")).unwrap_or(inner);
+            inner
+                .split('\n')
+                .enumerate()
+                .map(|(index, line)| if index == 0 { line } else { &line[quote_prefix(line).1..] }.trim_end_matches('\r'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            tex.to_string()
+        };
+        self.drawing(DrawingKind::Math, first..=last, source.trim().to_string());
+    }
+
+    /// Draws the `$$` blocks the markdown parser leaves broken, as at a blank line: a
+    /// line holding only `$$` (after its quote markers) opens a block that the next
+    /// such line in the same quote closes. Lines of code, tables, front matter and
+    /// math the parser found stay out of it.
+    fn broken_math(&mut self) {
+        let mut open: Option<(usize, u8)> = None;
+        for row in 0..self.lines.len() {
+            let info = &self.lines[row];
+            let taken = info.code_block.is_some()
+                || info.drawing.is_some()
+                || info.table.is_some()
+                || info.spans.iter().any(|(_, style)| style.contains(Style::MATH))
+                || self.frontmatter.as_ref().is_some_and(|rows| rows.contains(&row));
+            let line = &self.text[self.line_range(row)];
+            let (depth, prefix) = quote_prefix(line);
+            let fence = !taken && line[prefix..].trim() == "$$";
+            match open {
+                Some((first, open_depth)) if depth == open_depth && !taken => {
+                    if fence {
+                        let source: Vec<&str> = (first + 1..row)
+                            .map(|row| {
+                                let line = &self.text[self.line_range(row)];
+                                line[quote_prefix(line).1..].trim_end_matches('\r')
+                            })
+                            .collect();
+                        let source = source.join("\n");
+                        if !source.trim().is_empty() {
+                            self.drawing(DrawingKind::Math, first..=row, source.trim().to_string());
+                        }
+                        open = None;
+                    }
+                }
+                _ => open = fence.then_some((row, depth)),
+            }
         }
     }
 
@@ -661,20 +734,7 @@ impl Analyzer<'_> {
                 continue; // already measured for an outer quote
             }
             let line = self.line_range(row);
-            let bytes = self.text[line.clone()].as_bytes();
-            let mut depth = 0;
-            let mut prefix = 0;
-            loop {
-                let spaces = bytes[prefix..].iter().take(3).take_while(|&&b| b == b' ').count();
-                if bytes.get(prefix + spaces) != Some(&b'>') {
-                    break;
-                }
-                depth += 1;
-                prefix += spaces + 1;
-                if bytes.get(prefix) == Some(&b' ') {
-                    prefix += 1;
-                }
-            }
+            let (depth, prefix) = quote_prefix(&self.text[line.clone()]);
             if depth == 0 {
                 continue; // a lazy continuation line
             }
