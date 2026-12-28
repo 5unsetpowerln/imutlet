@@ -48,9 +48,14 @@ fn list_parts(line: &str) -> Option<(usize, Option<char>)> {
         if digits > 0 && rest[digits..].starts_with(['.', ')']) && rest[digits + 1..].starts_with(' ') { digits + 2 } else { return None }
     };
     let after = &rest[marker..];
-    let task = (after.len() >= 3 && after.starts_with('[') && after[2..].starts_with(']'))
-        .then(|| after[1..].chars().next())
-        .flatten()
+    // The mark is a character, not a byte: a link's text after "[" may be Japanese.
+    let task = after
+        .strip_prefix('[')
+        .and_then(|rest| {
+            let mut chars = rest.chars();
+            let mark = chars.next()?;
+            chars.as_str().starts_with(']').then_some(mark)
+        })
         .filter(|mark| matches!(mark, ' ' | 'x' | 'X'));
     Some((indent + marker, task))
 }
@@ -215,6 +220,12 @@ mod tests {
         assert_eq!(run("- [x] buy| milk", |t, s| Some(toggle_checkbox(t, s))), "- [ ] buy| milk");
         assert_eq!(run("  1. item|", |t, s| Some(toggle_checkbox(t, s))), "  1. [ ] item|");
         assert_eq!(run("|", |t, s| Some(toggle_checkbox(t, s))), "- [ ] |");
+        // Text after the marker that starts with "[" and a character of several bytes.
+        assert_eq!(
+            run("- [\u{30ea}\u{30f3}\u{30af}](https://example.com)|", |t, s| Some(toggle_checkbox(t, s))),
+            "- [ ] [\u{30ea}\u{30f3}\u{30af}](https://example.com)|"
+        );
+        assert_eq!(run("1. [\u{8cc7}](url)|", |t, s| Some(toggle_checkbox(t, s))), "1. [ ] [\u{8cc7}](url)|");
     }
 
     #[test]
