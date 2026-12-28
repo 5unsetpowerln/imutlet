@@ -22,6 +22,9 @@ use crate::theme::{self, color, mono_font, text_font, token_color};
 
 const PADDING_X: f32 = 40.;
 const PADDING_Y: f32 = 28.;
+/// The note's title above its text: its size against the text's, and the room below it.
+const TITLE_SCALE: f32 = 1.9;
+const TITLE_GAP: f32 = 18.;
 const MAX_TEXT_WIDTH: f32 = 780.;
 const BASE_SIZE: f32 = 16.;
 const LINE_SPACING: f32 = 1.65;
@@ -198,6 +201,9 @@ pub(super) struct Layout {
     pub selection: Vec<Bounds<Pixels>>,
     pub marks: Vec<Bounds<Pixels>>,
     pub cursor: Option<Bounds<Pixels>>,
+    /// The note's title above its first line: its shape, where it starts and its line
+    /// height.
+    pub title: Option<(ShapedLine, Point<Pixels>, Pixels)>,
 }
 
 /// What lies under a point of the editor.
@@ -393,8 +399,24 @@ impl Editor {
                 })
             })
             .collect();
+        // The title takes the room above the first row and scrolls with the text.
+        let title = self.title.clone().map(|title| {
+            let scale = theme::text_scale();
+            let font_size = px(BASE_SIZE * TITLE_SCALE * scale);
+            let run = TextRun {
+                len: title.len(),
+                font: text_font().bold(),
+                color: color(theme::HEADING),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(title, font_size, &[run], None);
+            (shaped, font_size * 1.3, px(TITLE_GAP * scale))
+        });
+        let title_room = title.as_ref().map_or(px(0.), |(_, line_height, gap)| *line_height + *gap);
         let mut tops = Vec::with_capacity(row_count);
-        let mut total = px(PADDING_Y);
+        let mut total = px(PADDING_Y) + title_room;
         for height in &heights {
             tops.push(total);
             total += *height;
@@ -484,7 +506,8 @@ impl Editor {
             }
         }
 
-        Rc::new(Layout { bounds, text_left, text_width, lines, selection: selection_rects, marks: mark_rects, cursor })
+        let title = title.map(|(shaped, line_height, _)| (shaped, point(text_left, bounds.top() + px(PADDING_Y) - self.scroll_y), line_height));
+        Rc::new(Layout { bounds, text_left, text_width, lines, selection: selection_rects, marks: mark_rects, cursor, title })
     }
 
     fn layout_row(
@@ -1007,6 +1030,9 @@ fn paint_fold_arrow(line: &LineLayout, folded: bool, text_left: Pixels, window: 
 }
 
 fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut App) {
+    if let Some((title, origin, line_height)) = &layout.title {
+        let _ = title.paint(*origin, *line_height, TextAlign::Left, None, window, cx);
+    }
     for line in &layout.lines {
         if let Some(folded) = line.fold {
             paint_fold_arrow(line, folded, layout.text_left, window);

@@ -966,6 +966,9 @@ impl Workspace {
             return render_file(file);
         }
         if let Some(tab) = tab.filter(|tab| tab.note.is_some()) {
+            // The note's name heads its text, following it when it is renamed.
+            let title = tab.title();
+            tab.editor.update(cx, |editor, cx| editor.set_title(Some(title.into()), cx));
             return div()
                 .size_full()
                 .flex()

@@ -255,6 +255,8 @@ pub struct Editor {
     suggestions: Option<Suggestions>,
     /// Reading view: everything rendered, no caret, no edits but checkboxes.
     reading: bool,
+    /// The note's name, shown as a title above its first line.
+    title: Option<gpui::SharedString>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -284,6 +286,7 @@ impl Editor {
             folds: Vec::new(),
             hidden: Vec::new(),
             unresolved: Default::default(),
+            title: None,
             heights: HashMap::new(),
             table_columns: HashMap::new(),
             last_layout: None,
@@ -360,6 +363,14 @@ impl Editor {
         self.suggestions = None;
         self.marked = None;
         cx.notify();
+    }
+
+    /// Sets the title shown above the first line, or none.
+    pub fn set_title(&mut self, title: Option<gpui::SharedString>, cx: &mut Context<Self>) {
+        if title != self.title {
+            self.title = title;
+            cx.notify();
+        }
     }
 
     /// Where the editor is in its note: the selection's anchor and head, and how far
