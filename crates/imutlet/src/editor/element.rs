@@ -998,6 +998,7 @@ impl Element for EditorElement {
             let layout = editor.layout(bounds, window, cx);
             editor.last_layout = Some(layout.clone());
             editor.place_suggestions(cx);
+            editor.place_input_method(window);
             layout
         })
     }

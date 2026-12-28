@@ -256,6 +256,8 @@ pub struct Editor {
     /// Where the suggestions' query starts on screen, taken from the last layout
     /// while it was current, for render, which runs before the next layout.
     suggestion_anchor: Option<Bounds<Pixels>>,
+    /// Where the input method was last told the text is, while this editor has focus.
+    input_method_bounds: Option<Bounds<Pixels>>,
     /// Reading view: everything rendered, no caret, no edits but checkboxes.
     reading: bool,
     /// The note's name, shown as a title above its first line.
@@ -299,6 +301,7 @@ impl Editor {
             marks: Vec::new(),
             suggestions: None,
             suggestion_anchor: None,
+            input_method_bounds: None,
             reading: false,
         }
     }
@@ -751,6 +754,30 @@ impl Editor {
         self.selecting = false;
     }
 
+    /// Tells the input method where the text is whenever a layout moves it. The
+    /// platform asks by itself only when focus comes into the window and right
+    /// after the input method changes the text, before that text is laid out, so
+    /// without this its candidate window stays where focus came in.
+    pub(super) fn place_input_method(&mut self, window: &mut Window) {
+        if !self.focus_handle.is_focused(window) {
+            // Told again when focus comes back, as another editor may have moved it.
+            self.input_method_bounds = None;
+            return;
+        }
+        let buffer = self.document.buffer();
+        let marked = self.marked.as_ref().map(|range| buffer.range_to_utf16(range));
+        let selection = self.document.selection();
+        let selection = UTF16Selection { range: buffer.range_to_utf16(&selection.range()), reversed: selection.is_reversed() };
+        // The same place the platform asks for, so the two never disagree.
+        let bounds = gpui::PlatformInputHandler::compute_ime_candidate_bounds(marked, &selection, |range| {
+            self.bounds_for_offsets(buffer.range_from_utf16(&range))
+        });
+        if bounds.is_some() && bounds != self.input_method_bounds {
+            self.input_method_bounds = bounds;
+            window.invalidate_character_coordinates();
+        }
+    }
+
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(24.));
         self.scroll_y = (self.scroll_y - delta.y).max(px(0.));
@@ -1155,6 +1182,45 @@ mod tests {
             let (_, after) = compose_then_ask(text, cursor, steps, cx);
             assert!(after.is_some(), "the next frame tells where the text is: {text:?} {steps:?}");
         }
+    }
+
+    #[gpui::test]
+    fn tells_the_input_method_where_the_text_moved(cx: &mut TestAppContext) {
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new("Paragraph one", cx));
+        editor.update_in(cx, |editor, window, cx| {
+            window.focus(&editor.focus_handle, cx);
+            editor.document.set_selection(Selection::cursor(13));
+        });
+        cx.run_until_parked();
+        let told = |editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.input_method_bounds).expect("told once laid out")
+        };
+        let at_end = told(&editor, cx);
+
+        // A new line: the next text starts below, at the left.
+        editor.update_in(cx, |editor, window, cx| editor.replace_text_in_range(None, "\n", window, cx));
+        cx.run_until_parked();
+        let below = told(&editor, cx);
+        assert!(below.origin.y > at_end.origin.y && below.origin.x < at_end.origin.x, "{at_end:?} then {below:?}");
+
+        // Composing there: where the composed text starts, as the platform asks.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "\u{304b}", Some(1..1), window, cx);
+        });
+        cx.run_until_parked();
+        let composing = told(&editor, cx);
+        let start = editor.read_with(cx, |editor, _| editor.bounds_for_offsets(14..14)).expect("in view");
+        assert_eq!(composing, start);
+        let after = editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "\u{304b}\u{3044}", Some(2..2), window, cx);
+            editor.unmark_text(window, cx);
+            editor.document.selection().head
+        });
+        cx.run_until_parked();
+        let typed = told(&editor, cx);
+        let caret = editor.read_with(cx, |editor, _| editor.bounds_for_offsets(after..after)).expect("in view");
+        assert_eq!(typed, caret);
+        assert!(typed.origin.x > composing.origin.x);
     }
 
     #[gpui::test]
