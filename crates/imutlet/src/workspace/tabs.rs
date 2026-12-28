@@ -821,6 +821,7 @@ impl Workspace {
         if only {
             if let Some(tab) = self.tab_mut(id) {
                 tab.note = None;
+                tab.file = None;
                 tab.save_task = None;
                 tab.editor.update(cx, |editor, cx| editor.reset("", false, cx));
             }

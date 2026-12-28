@@ -407,8 +407,9 @@ impl Workspace {
     /// Takes the tabs of notes at `path` or inside it out of autosave while they move.
     /// Refused while one of them is being saved, which would write to the old path.
     fn hold_notes(&mut self, path: &str, cx: &mut Context<Self>) -> Result<Vec<HeldNote>, String> {
+        // Only notes are saved: a tab showing an image or a PDF has nothing to hold.
         let ids: Vec<usize> =
-            self.tabs().filter(|tab| tab.path().is_some_and(|note| inside(note, path))).map(|tab| tab.id).collect();
+            self.tabs().filter(|tab| tab.note.as_ref().is_some_and(|note| inside(&note.path, path))).map(|tab| tab.id).collect();
         if ids.iter().any(|id| self.tab(*id).and_then(|tab| tab.note.as_ref()).is_some_and(|note| note.saving)) {
             return Err("A note is being saved. Try again in a moment.".into());
         }
@@ -527,8 +528,10 @@ impl Workspace {
             this.release_notes(&held);
             match result {
                 Ok(_) => {
-                    for held in &held {
-                        this.forget_tab(held.id, cx);
+                    let files: Vec<usize> =
+                        this.tabs().filter(|tab| tab.file.as_ref().is_some_and(|file| inside(&file.path, &path))).map(|tab| tab.id).collect();
+                    for id in held.iter().map(|held| held.id).chain(files) {
+                        this.forget_tab(id, cx);
                     }
                     this.forget(&path, cx);
                     this.refocus = true;
@@ -574,6 +577,9 @@ impl Workspace {
         for tab in self.tabs_mut() {
             if let Some(note) = tab.note.as_mut() {
                 follow(&mut note.path);
+            }
+            if let Some(file) = tab.file.as_mut() {
+                follow(&mut file.path);
             }
             tab.back.iter_mut().chain(tab.forward.iter_mut()).chain(tab.opening.as_mut()).for_each(follow);
         }
