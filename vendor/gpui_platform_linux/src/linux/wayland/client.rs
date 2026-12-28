@@ -38,7 +38,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -107,8 +107,8 @@ use gpui::{
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -367,6 +367,13 @@ pub(crate) struct WaylandClientState {
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    /// The fingers on a touch screen, by the id the compositor gave them: the
+    /// window each went down on, the id GPUI knows it by, and where it is.
+    touches: FxHashMap<i32, ActiveTouch>,
+    /// The next touch's GPUI id. The compositor reuses its ids for later
+    /// touches, and GPUI's must not be reused.
+    next_touch_id: u64,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
@@ -1071,6 +1078,9 @@ impl WaylandConnection {
             wl_seat: seat,
             wl_pointer: None,
             wl_keyboard: None,
+            wl_touch: None,
+            touches: FxHashMap::default(),
+            next_touch_id: 0,
             pinch_gesture: None,
             pinch_scale: 1.0,
             cursor_shape_device: None,
@@ -1641,6 +1651,9 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
                         wl_keyboard.release();
                     }
+                    if let Some(wl_touch) = state.wl_touch.take() {
+                        wl_touch.release();
+                    }
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
                 }
@@ -2028,7 +2041,93 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                let touch = seat.get_touch(qh, ());
+                if let Some(wl_touch) = state.wl_touch.replace(touch) {
+                    wl_touch.release();
+                }
+            }
         }
+    }
+}
+
+#[derive(Clone)]
+struct ActiveTouch {
+    window: WaylandWindowStatePtr,
+    id: TouchId,
+    position: Point<Pixels>,
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        // Each finger is passed on as it changes; GPUI's window recognizes
+        // taps, pans (as scrolling, with momentum) and long presses from them.
+        let mut inputs: SmallVec<[(WaylandWindowStatePtr, TouchEvent); 2]> = SmallVec::new();
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                let Some(window) = get_window(&mut state, &surface.id()) else {
+                    return;
+                };
+                let touch = ActiveTouch {
+                    window,
+                    id: TouchId(state.next_touch_id),
+                    position: point(px(x as f32), px(y as f32)),
+                };
+                state.next_touch_id += 1;
+                state.touches.insert(id, touch.clone());
+                inputs.push((touch.window, touch_event(touch.id, TouchPhase::Started, touch.position)));
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let Some(touch) = state.touches.get_mut(&id) else {
+                    return;
+                };
+                touch.position = point(px(x as f32), px(y as f32));
+                inputs.push((
+                    touch.window.clone(),
+                    touch_event(touch.id, TouchPhase::Moved, touch.position),
+                ));
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let Some(touch) = state.touches.remove(&id) else {
+                    return;
+                };
+                inputs.push((touch.window, touch_event(touch.id, TouchPhase::Ended, touch.position)));
+            }
+            wl_touch::Event::Cancel => {
+                for (_, touch) in state.touches.drain() {
+                    inputs.push((
+                        touch.window,
+                        touch_event(touch.id, TouchPhase::Cancelled, touch.position),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        drop(state);
+        for (window, event) in inputs {
+            window.handle_input(PlatformInput::Touch(event));
+        }
+    }
+}
+
+fn touch_event(id: TouchId, phase: TouchPhase, position: Point<Pixels>) -> TouchEvent {
+    TouchEvent {
+        id,
+        phase,
+        position,
+        predicted_position: None,
+        force: None,
     }
 }
 
