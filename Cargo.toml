@@ -14,3 +14,8 @@ gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# gpui's Linux platform crate, kept here to add what the published one lacks; see
+# vendor/gpui_platform_linux/PATCHES.md.
+[patch.crates-io]
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
