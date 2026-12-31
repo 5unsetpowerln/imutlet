@@ -4,6 +4,7 @@
 //! code blocks it holds.
 
 mod analysis;
+mod blocks;
 mod display;
 mod links;
 mod list;
@@ -11,7 +12,7 @@ mod meta;
 mod properties;
 
 pub use analysis::{
-    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, Drawing, DrawingKind, ImageRef, ImageSize, LineInfo, LineKind, LinkRef, ListLine, PropertyRow, Style, TableBlock, TaskRef,
+    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, Drawing, DrawingKind, ImageRef, ImageSize, Indent, LineInfo, LineKind, LinkRef, ListLine, PropertyRow, Style, TableBlock, TaskRef,
     analyze,
 };
 pub use display::{DisplayLine, display_line};

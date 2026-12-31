@@ -3,7 +3,9 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Parser, Tag};
+
+use crate::blocks::{blocks, options};
 
 /// A link or embed, by the bytes that name its target.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,16 +24,19 @@ pub struct LinkSpan {
 /// The wikilinks, inline links and images of a note that name a file: links to the
 /// web, to e-mail addresses and to a heading of the note itself are left out.
 pub fn links(text: &str) -> Vec<LinkSpan> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_MATH
-        | Options::ENABLE_GFM
-        | Options::ENABLE_WIKILINKS;
     let mut spans = Vec::new();
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    for block in blocks(text) {
+        for mut span in block_links(&block.text, block.first()) {
+            span.range = block.source(span.range.start)..block.source(span.range.end);
+            spans.push(span);
+        }
+    }
+    spans
+}
+
+fn block_links(text: &str, front_matter: bool) -> Vec<LinkSpan> {
+    let mut spans = Vec::new();
+    for (event, range) in Parser::new_ext(text, options(front_matter)).into_offset_iter() {
         let link_type = match event {
             Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => link_type,
             _ => continue,

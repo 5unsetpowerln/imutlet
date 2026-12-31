@@ -1,6 +1,8 @@
 use std::ops::{BitOr, Range, RangeInclusive};
 
-use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
+
+use crate::blocks::{Block, blocks, options};
 
 use crate::properties::{PropertyLine, property_line};
 use crate::{BULLET, TASK_DONE, TASK_OPEN};
@@ -208,10 +210,24 @@ pub struct ListLine {
     pub item: bool,
 }
 
+/// How far a line is shifted by the tabs at its head: the block of lines it is read
+/// in, without those tabs, as a note of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Indent {
+    /// How many steps right its block is.
+    pub level: u8,
+    /// How many tabs at its head were taken off to read it. Fewer than `level` only on
+    /// a blank line, or on a line of a code block or math whose own text starts with
+    /// fewer tabs.
+    pub tabs: u8,
+}
+
 /// What one source line looks like. Ranges are byte ranges relative to the line start.
 #[derive(Clone, Debug, Default)]
 pub struct LineInfo {
     pub kind: LineKind,
+    /// How far the tabs at its head shift the line as a whole.
+    pub indent: Indent,
     pub quote_depth: u8,
     /// The callout this line belongs to, when its quote opens with `[!kind]`.
     pub callout: Option<CalloutLine>,
@@ -290,7 +306,73 @@ impl Analysis {
     }
 }
 
+/// How a note is shown: each block of lines indented with tabs is read without them,
+/// as a note of its own.
 pub fn analyze(text: &str) -> Analysis {
+    let blocks = blocks(text);
+    if let [block] = blocks.as_slice()
+        && block.level == 0
+    {
+        return analyze_block(text, true);
+    }
+    let mut analysis = Analysis::default();
+    for block in &blocks {
+        analysis.append(analyze_block(&block.text, block.first()), block);
+    }
+    analysis
+}
+
+impl Analysis {
+    /// Adds what a block's text shows, its rows and ranges moved to where they are in
+    /// the note.
+    fn append(&mut self, part: Analysis, block: &Block) {
+        let first = block.rows.start;
+        let rows = |range: RangeInclusive<usize>| range.start() + first..=range.end() + first;
+        let (code_blocks, drawings, tables) = (self.code_blocks.len(), self.drawings.len(), self.tables.len());
+        for (index, mut line) in part.lines.into_iter().enumerate() {
+            let tabs = block.tabs(index);
+            line.shift(tabs);
+            line.indent = Indent { level: block.level as u8, tabs: tabs as u8 };
+            line.code_block = line.code_block.map(|block| block + code_blocks);
+            line.drawing = line.drawing.map(|drawing| drawing + drawings);
+            line.table = line.table.map(|table| table + tables);
+            self.lines.push(line);
+        }
+        self.code_blocks.extend(part.code_blocks.into_iter().map(|code| CodeBlock {
+            rows: rows(code.rows.clone()),
+            content: block.source_edge(code.content.start)..block.source_edge(code.content.end),
+            ..code
+        }));
+        self.drawings.extend(part.drawings.into_iter().map(|drawing| Drawing { rows: rows(drawing.rows.clone()), ..drawing }));
+        self.tables.extend(part.tables.into_iter().map(|table| TableBlock { rows: rows(table.rows.clone()), ..table }));
+        if let Some(frontmatter) = part.frontmatter {
+            self.frontmatter = Some(rows(frontmatter));
+        }
+    }
+}
+
+impl LineInfo {
+    /// Moves its ranges `by` bytes right, for a line read without the tabs at its head.
+    fn shift(&mut self, by: usize) {
+        if by == 0 {
+            return;
+        }
+        let moved = |range: &Range<usize>| range.start + by..range.end + by;
+        self.spans.iter_mut().for_each(|(range, _)| *range = moved(range));
+        self.hidden.iter_mut().for_each(|range| *range = moved(range));
+        self.replacements.iter_mut().for_each(|(range, _)| *range = moved(range));
+        self.images.iter_mut().for_each(|image| image.range = moved(&image.range));
+        self.links.iter_mut().for_each(|link| link.range = moved(&link.range));
+        if let Some(task) = &mut self.task {
+            task.range = moved(&task.range);
+        }
+        if let Some(list) = &mut self.list {
+            list.indent += by;
+        }
+    }
+}
+
+fn analyze_block(text: &str, front_matter: bool) -> Analysis {
     let mut line_starts = vec![0];
     line_starts.extend(text.match_indices('\n').map(|(index, _)| index + 1));
     let mut analyzer = Analyzer {
@@ -306,15 +388,7 @@ pub fn analyze(text: &str) -> Analysis {
         list_depth: 0,
         items: Vec::new(),
     };
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_MATH
-        | Options::ENABLE_GFM
-        | Options::ENABLE_WIKILINKS;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(text, options(front_matter)).into_offset_iter() {
         analyzer.event(event, range);
     }
     analyzer.broken_math();

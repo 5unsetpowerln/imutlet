@@ -1,7 +1,9 @@
 //! What a note says about itself, for the panes that list it: its headings, for the
 //! outline, and its tags, for the tag pane and search.
 
-use pulldown_cmark::{Event, MetadataBlockKind, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, MetadataBlockKind, Parser, Tag, TagEnd};
+
+use crate::blocks::{blocks, options};
 
 use crate::properties::{Property, parse_properties};
 
@@ -11,19 +13,8 @@ pub struct Heading {
     pub level: u8,
     /// Its text without markup.
     pub text: String,
-    /// Where its line starts in the note.
+    /// Where its line starts in the note, after the tabs that indent it.
     pub offset: usize,
-}
-
-fn options() -> Options {
-    Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_MATH
-        | Options::ENABLE_GFM
-        | Options::ENABLE_WIKILINKS
 }
 
 /// The length of the tag name after a `#` at `index` of `text`, if it starts one: the
@@ -44,8 +35,19 @@ pub fn tag_length(text: &str, index: usize) -> Option<usize> {
 
 pub fn headings(text: &str) -> Vec<Heading> {
     let mut headings = Vec::new();
+    for block in blocks(text) {
+        for mut heading in block_headings(&block.text, block.first()) {
+            heading.offset = block.source(heading.offset);
+            headings.push(heading);
+        }
+    }
+    headings
+}
+
+fn block_headings(text: &str, front_matter: bool) -> Vec<Heading> {
+    let mut headings = Vec::new();
     let mut open: Option<Heading> = None;
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(text, options(front_matter)).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 let offset = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
@@ -70,6 +72,13 @@ pub fn headings(text: &str) -> Vec<Heading> {
 /// front matter first.
 pub fn tags(text: &str) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
+    for block in blocks(text) {
+        block_tags(&block.text, block.first(), &mut tags);
+    }
+    tags
+}
+
+fn block_tags(text: &str, front_matter: bool, tags: &mut Vec<String>) {
     let mut add = |tag: &str| {
         let tag = tag.trim().trim_start_matches('#');
         if !tag.is_empty() && !tags.iter().any(|known| known == tag) {
@@ -78,7 +87,7 @@ pub fn tags(text: &str) -> Vec<String> {
     };
     let mut in_front_matter = false;
     let mut in_code = false;
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(text, options(front_matter)).into_offset_iter() {
         match event {
             Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)) => in_front_matter = true,
             Event::End(TagEnd::MetadataBlock(_)) => in_front_matter = false,
@@ -96,7 +105,6 @@ pub fn tags(text: &str) -> Vec<String> {
             _ => {}
         }
     }
-    tags
 }
 
 /// Splits a property's values, a list's as they are and a single value at `separators`.
@@ -122,7 +130,7 @@ fn front_matter_tags(yaml: &str) -> Vec<String> {
 
 /// The note's front matter as properties, or none when it has no front matter.
 pub fn properties(text: &str) -> Vec<Property> {
-    let mut parser = Parser::new_ext(text, options());
+    let mut parser = Parser::new_ext(text, options(true));
     if !matches!(parser.next(), Some(Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)))) {
         return Vec::new();
     }

@@ -1,6 +1,6 @@
 use imutlet_markdown::{
-    Alignment, Analysis, BULLET, ListLine, ImageSize, CalloutKind, CalloutLine, DisplayLine, DrawingKind, LineKind, Style, TASK_DONE, TASK_OPEN, analyze,
-    display_line,
+    Alignment, Analysis, BULLET, CalloutKind, CalloutLine, DisplayLine, DrawingKind, ImageSize, Indent, LineKind, ListLine, Style, TASK_DONE, TASK_OPEN, analyze,
+    display_line, headings, links, tags,
 };
 
 fn line(text: &str, row: usize) -> &str {
@@ -90,8 +90,9 @@ fn list_lines_know_their_depth_and_indentation() {
     assert_eq!(lists[1], item(2, 2));
     assert_eq!(lists[2], item(3, 4));
     assert_eq!(lists[3], Some(ListLine { depth: 3, indent: 4, item: false }));
-    // A tab reaches column 4, where the text of "two" starts: an item under it.
-    assert_eq!(lists[4], item(3, 1));
+    // A line indented with a tab is read in a block of its own: a list of its own,
+    // its marker after the tab.
+    assert_eq!(lists[4], item(1, 1));
     assert_eq!(lists[5], item(1, 0));
     assert_eq!(lists[7], Some(ListLine { depth: 1, indent: 0, item: false }));
     // A blank line ends the item; without it, the line would continue "loose".
@@ -274,4 +275,55 @@ fn display_math_is_drawn_in_quotes_and_across_blank_lines() {
     assert!(maths("```\n$$\nx\n$$\n```\n").is_empty());
     assert!(maths("$$\nno end\n").is_empty());
     assert_eq!(maths("Text $$\nx\n$$\n\n$$\ny\n$$\n"), [(4..=6, "y".to_string())]);
+}
+
+#[test]
+fn lines_indented_with_tabs_read_as_notes_of_their_own() {
+    let one = Indent { level: 1, tabs: 1 };
+    // After a blank line a tab would make indented code; after a paragraph, more of it.
+    let text = "Top\n\n\t![[a.png]]\n\t## Sub\nPara\n\t---";
+    let analysis = analyze(text);
+    assert_eq!(analysis.lines[0].indent, Indent::default());
+    assert_eq!(analysis.lines[2].indent, one);
+    assert!(analysis.code_blocks.is_empty());
+    let image = &analysis.lines[2].images[0];
+    assert_eq!((image.source.as_str(), &line(text, 2)[image.range.clone()]), ("a.png", "![[a.png]]"));
+    assert_eq!(analysis.lines[3].kind, LineKind::Heading(2));
+    assert_eq!(shown(text, &analysis, 3).text, "\tSub");
+    // A rule under a paragraph one step left does not make the paragraph a heading.
+    assert_eq!(analysis.lines[4].kind, LineKind::Text);
+    assert_eq!(analysis.lines[5].kind, LineKind::Rule);
+}
+
+#[test]
+fn code_blocks_keep_their_rows_at_the_level_they_open_at() {
+    let text = "```\n\tcode\n```\nPara\n\t```rust\n\tlet x = 1;\n\n\t```";
+    let analysis = analyze(text);
+    let [top, inner] = analysis.code_blocks.as_slice() else { panic!("{:?}", analysis.code_blocks) };
+    assert_eq!((top.rows.clone(), &text[top.content.clone()]), (0..=2, "\tcode"));
+    assert_eq!(analysis.lines[1].indent, Indent::default());
+    assert_eq!((inner.rows.clone(), inner.language.as_deref()), (4..=7, Some("rust")));
+    assert_eq!(&text[inner.content.clone()], "\tlet x = 1;\n");
+    assert_eq!(analysis.lines[5].code_block, Some(1));
+    assert_eq!(analysis.lines[5].indent, Indent { level: 1, tabs: 1 });
+    // A blank line in the block is in it, at its level, with no tab to take off.
+    assert_eq!(analysis.lines[6].indent, Indent { level: 1, tabs: 0 });
+    assert_eq!(analysis.lines[6].code_block, Some(1));
+}
+
+#[test]
+fn front_matter_is_read_only_at_the_start_of_the_note() {
+    assert_eq!(analyze("---\ntitle: x\n---\n\tA").frontmatter, Some(0..=2));
+    assert_eq!(analyze("\tA\n---\nx: 1\n---").frontmatter, None);
+}
+
+#[test]
+fn links_headings_and_tags_under_tabs_are_found_where_they_are() {
+    let text = "x\n\t# Head\n\n\tSee [[Note]] #idea";
+    let found = links(text);
+    assert_eq!(found.len(), 1);
+    assert_eq!(&text[found[0].range.clone()], "Note");
+    let heading = &headings(text)[0];
+    assert_eq!((heading.level, heading.text.as_str(), heading.offset), (1, "Head", 3));
+    assert_eq!(tags(text), vec!["idea"]);
 }
