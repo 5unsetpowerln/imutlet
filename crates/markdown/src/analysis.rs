@@ -196,6 +196,18 @@ pub enum PropertyRow {
     Close,
 }
 
+/// A line of a list item: the line that starts it, or one that continues it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ListLine {
+    /// How deep the item's list is nested: 1 for a list not in another one.
+    pub depth: u8,
+    /// The bytes of the line's list indentation: up to the item's marker, or as
+    /// much of that as a continuing line has.
+    pub indent: usize,
+    /// Whether the line starts its item, and so holds its marker.
+    pub item: bool,
+}
+
 /// What one source line looks like. Ranges are byte ranges relative to the line start.
 #[derive(Clone, Debug, Default)]
 pub struct LineInfo {
@@ -207,6 +219,8 @@ pub struct LineInfo {
     pub property_row: Option<PropertyRow>,
     /// The table this line belongs to, as an index into `Analysis::tables`.
     pub table: Option<usize>,
+    /// Where the line sits in a list, when it starts or continues an item.
+    pub list: Option<ListLine>,
     /// The code block this line belongs to, as an index into `Analysis::code_blocks`.
     pub code_block: Option<usize>,
     /// The drawing this line belongs to, as an index into `Analysis::drawings`.
@@ -289,6 +303,8 @@ pub fn analyze(text: &str) -> Analysis {
         frontmatter: None,
         open: Vec::new(),
         in_code_block: false,
+        list_depth: 0,
+        items: Vec::new(),
     };
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
@@ -347,6 +363,10 @@ struct Analyzer<'a> {
     frontmatter: Option<RangeInclusive<usize>>,
     open: Vec<Open>,
     in_code_block: bool,
+    /// How many lists the parser is in.
+    list_depth: u8,
+    /// The items the parser is in, innermost last: the row each starts on and its line.
+    items: Vec<(usize, ListLine)>,
 }
 
 impl Analyzer<'_> {
@@ -411,8 +431,13 @@ impl Analyzer<'_> {
         match event {
             Event::Start(tag) => {
                 self.extend_inner(&range);
+                if matches!(tag, Tag::List(_)) {
+                    self.list_depth += 1;
+                }
                 self.start(tag, range.clone());
             }
+            Event::End(TagEnd::List(_)) => self.list_depth = self.list_depth.saturating_sub(1),
+            Event::End(TagEnd::Item) => self.end_item(range),
             Event::End(tag) => self.end(tag),
             Event::Text(_) => {
                 self.extend_inner(&range);
@@ -859,6 +884,9 @@ impl Analyzer<'_> {
         let rest = &self.text[start..line.end];
         let bytes = rest.as_bytes();
         let relative = start - line.start;
+        let list = ListLine { depth: self.list_depth.max(1), indent: relative, item: true };
+        self.lines[row].list = Some(list);
+        self.items.push((row, list));
         if matches!(bytes.first(), Some(b'-' | b'*' | b'+')) {
             let marker = relative..relative + 1;
             self.lines[row].spans.push((marker.clone(), Style::LIST_MARKER));
@@ -868,6 +896,27 @@ impl Analyzer<'_> {
             if digits > 0 && matches!(bytes.get(digits), Some(b'.' | b')')) {
                 self.lines[row].spans.push((relative..relative + digits + 1, Style::LIST_MARKER));
             }
+        }
+    }
+
+    /// The lines an item continues on, which no deeper item took, belong to it, with
+    /// as much of its indentation as each has.
+    fn end_item(&mut self, range: Range<usize>) {
+        let Some((first, list)) = self.items.pop() else {
+            return;
+        };
+        // Blank lines after its text are between lists, not in the item.
+        let mut last = self.row(range.end.saturating_sub(1).max(range.start));
+        while last > first && self.text[self.line_range(last)].trim().is_empty() {
+            last -= 1;
+        }
+        for row in first + 1..=last {
+            if self.lines[row].list.is_some() {
+                continue;
+            }
+            let line = &self.text[self.line_range(row)];
+            let blank = line.len() - line.trim_start_matches([' ', '\t']).len();
+            self.lines[row].list = Some(ListLine { indent: list.indent.min(blank), item: false, ..list });
         }
     }
 

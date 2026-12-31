@@ -11,7 +11,7 @@ mod meta;
 mod properties;
 
 pub use analysis::{
-    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, Drawing, DrawingKind, ImageRef, ImageSize, LineInfo, LineKind, LinkRef, PropertyRow, Style, TableBlock, TaskRef,
+    Alignment, Analysis, CalloutKind, CalloutLine, CodeBlock, Drawing, DrawingKind, ImageRef, ImageSize, LineInfo, LineKind, LinkRef, ListLine, PropertyRow, Style, TableBlock, TaskRef,
     analyze,
 };
 pub use display::{DisplayLine, display_line};
@@ -20,8 +20,9 @@ pub use list::{ListContinuation, continue_line};
 pub use meta::{Heading, aliases, headings, properties, tag_length, tags};
 pub use properties::{Property, PropertyLine, parse_properties, property_line};
 
-/// The glyph shown instead of a bullet list marker.
-pub const BULLET: &str = "\u{2022}";
+/// The glyph shown instead of a bullet list marker, with a thin space after it so
+/// that a bullet drawn bigger over it has room before the text.
+pub const BULLET: &str = "\u{2022}\u{2009}";
 /// The glyphs shown instead of an open and a done task box.
 pub const TASK_OPEN: &str = "\u{2610}";
 pub const TASK_DONE: &str = "\u{2611}";

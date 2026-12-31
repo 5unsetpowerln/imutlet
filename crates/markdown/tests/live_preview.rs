@@ -1,5 +1,5 @@
 use imutlet_markdown::{
-    Alignment, Analysis, BULLET, ImageSize, CalloutKind, CalloutLine, DisplayLine, DrawingKind, LineKind, Style, TASK_DONE, TASK_OPEN, analyze,
+    Alignment, Analysis, BULLET, ListLine, ImageSize, CalloutKind, CalloutLine, DisplayLine, DrawingKind, LineKind, Style, TASK_DONE, TASK_OPEN, analyze,
     display_line,
 };
 
@@ -78,6 +78,26 @@ fn list_items_indented_with_tabs_get_their_markers() {
     assert_eq!(shown(text, &analysis, 2).text, "\t\t1. third");
     assert!(analysis.lines[2].spans.iter().any(|(range, style)| *range == (2..4) && *style == Style::LIST_MARKER));
     assert_eq!(shown(text, &analysis, 3).text, format!("\t{TASK_OPEN} task"));
+}
+
+#[test]
+fn list_lines_know_their_depth_and_indentation() {
+    let item = |depth, indent| Some(ListLine { depth, indent, item: true });
+    let text = "- top\n  - two\n    - three\n      more of three\n\t- tab\n1. one\n\n   loose\n\nafter";
+    let analysis = analyze(text);
+    let lists: Vec<_> = analysis.lines.iter().map(|line| line.list).collect();
+    assert_eq!(lists[0], item(1, 0));
+    assert_eq!(lists[1], item(2, 2));
+    assert_eq!(lists[2], item(3, 4));
+    assert_eq!(lists[3], Some(ListLine { depth: 3, indent: 4, item: false }));
+    // A tab reaches column 4, where the text of "two" starts: an item under it.
+    assert_eq!(lists[4], item(3, 1));
+    assert_eq!(lists[5], item(1, 0));
+    assert_eq!(lists[7], Some(ListLine { depth: 1, indent: 0, item: false }));
+    // A blank line ends the item; without it, the line would continue "loose".
+    assert_eq!(lists[9], None);
+    // Nor do blank lines after an item's text belong to it.
+    assert_eq!(analysis.lines[8].list, None);
 }
 
 #[test]

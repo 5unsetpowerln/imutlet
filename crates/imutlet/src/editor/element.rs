@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use gpui::{App, Bounds, ContentMask, Context, Corners, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Image, InspectorElementId, LayoutId, PathBuilder, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style as LayoutStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size};
 use imutlet_highlight::Token;
-use imutlet_markdown::{CalloutKind, CalloutLine, DisplayLine, Drawing, DrawingKind, ImageSize, LineInfo, LineKind, PropertyRow, Style, TASK_OPEN, display_line};
+use imutlet_markdown::{BULLET, CalloutKind, CalloutLine, DisplayLine, Drawing, DrawingKind, ImageSize, LineInfo, LineKind, ListLine, PropertyRow, Style, TASK_OPEN, display_line};
 
 use super::embed::{EmbedLayout, layout_embed};
 use super::table::{TableRow, callout_color};
@@ -30,6 +30,10 @@ const BASE_SIZE: f32 = 16.;
 const LINE_SPACING: f32 = 1.65;
 const CODE_SIZE: f32 = 14.;
 const CODE_INSET: f32 = 14.;
+/// How far right of the list it is in each list level's markers sit, in ems of its text.
+const LIST_STEP: f32 = 1.6;
+/// Where the guide of a list level runs, right of where its markers start, in ems.
+const LIST_GUIDE: f32 = 0.2;
 const QUOTE_INDENT: f32 = 18.;
 /// How wide a selected line break is drawn.
 const NEWLINE_WIDTH: f32 = 7.;
@@ -159,6 +163,10 @@ pub(super) struct LineLayout {
     fold: Option<bool>,
     /// How the row is drawn when it belongs to a table shown as a grid.
     table: Option<TableRow>,
+    /// The row's place in a list, where its list levels start and how far apart.
+    list: Option<(ListLine, Pixels, Pixels)>,
+    /// Where the bullet the row's marker is drawn as goes, from its text origin.
+    bullet: Option<Point<Pixels>>,
     /// The language shown on an inactive opening fence.
     label: Option<ShapedLine>,
     /// The images the line embeds, under its text.
@@ -234,7 +242,7 @@ impl Editor {
         let info = &self.analysis.lines[row];
         let mut hasher = DefaultHasher::new();
         self.document.buffer().line(row).hash(&mut hasher);
-        (active, kind_code(&info.kind), info.quote_depth, info.images.len()).hash(&mut hasher);
+        (active, kind_code(&info.kind), info.quote_depth, info.images.len(), info.list).hash(&mut hasher);
         // Lines alike in text can differ in the syntax drawn around them.
         (info.property_row, info.spans.len(), info.hidden.len(), info.replacements.len()).hash(&mut hasher);
         f32::from(width).to_bits().hash(&mut hasher);
@@ -555,7 +563,13 @@ impl Editor {
             None => display_line(self.document.buffer().line(row), spaced.as_ref().unwrap_or(info), active),
         };
         let runs = self.runs(row, &display, &style, active);
-        let wrap_width = (text_width - style.indent - if style.code_background { px(CODE_INSET) } else { px(0.) }).max(px(40.));
+        // A list row puts its marker a step right of the list it is in, whatever
+        // spaces or tabs it is indented with.
+        let list = info.list.filter(|_| pictured.is_none() && info.code_block.is_none() && info.table.is_none());
+        let step = style.font_size * LIST_STEP;
+        let target = list.map_or(px(0.), |list| step * list.depth.saturating_sub(1) as f32);
+        let wrap_width =
+            (text_width - style.indent - target - if style.code_background { px(CODE_INSET) } else { px(0.) }).max(px(40.));
         let wrapped = window
             .text_system()
             .shape_text(SharedString::from(display.text.clone()), style.font_size, &runs, Some(wrap_width), None)
@@ -578,7 +592,19 @@ impl Editor {
             };
             window.text_system().shape_line(language.into(), px(11.), &[run], None)
         });
-        let text_origin = point(text_left + style.indent, top + style.pad_top);
+        let mut text_origin = point(text_left + style.indent, top + style.pad_top);
+        let mut bullet = None;
+        if let Some(list) = list {
+            let marker = display.display_offset(list.indent);
+            let natural = wrapped.position_for_index(marker, style.line_height).map_or(px(0.), |position| position.x);
+            text_origin.x += (target - natural).max(px(0.));
+            if bullet_at(&display, list, active) == Some(marker)
+                && let Some(left) = wrapped.position_for_index(marker, style.line_height)
+                && let Some(right) = wrapped.position_for_index(marker + '\u{2022}'.len_utf8(), style.line_height)
+            {
+                bullet = Some(point((left.x + right.x) / 2., left.y + style.line_height / 2.));
+            }
+        }
         let mut line = LineLayout {
             row,
             active,
@@ -593,6 +619,8 @@ impl Editor {
             callout: info.callout,
             fold: None,
             table: None,
+            list: list.map(|list| (list, text_left + style.indent, step)),
+            bullet,
             label,
             images: Vec::new(),
             notes: Vec::new(),
@@ -740,6 +768,7 @@ impl Editor {
         boundaries.sort_unstable();
         boundaries.dedup();
 
+        let bullet = info.list.and_then(|list| bullet_at(display, list, active));
         let style_at = |position: usize| {
             let mut offset = 0;
             for (len, style) in &display.runs {
@@ -802,7 +831,12 @@ impl Editor {
                 if let Some(token) = token {
                     hex = token_color(token);
                 }
-                let foreground = color(hex);
+                // The bullet is painted as a shape over its glyph, which keeps its room.
+                let foreground = if bullet.is_some_and(|at| at <= start && end <= at + BULLET.len()) {
+                    gpui::transparent_black()
+                } else {
+                    color(hex)
+                };
                 let background_color = if span.contains(Style::CODE) && !style.code_background {
                     Some(color(theme::INLINE_CODE_BACKGROUND))
                 } else if span.contains(Style::HIGHLIGHT) {
@@ -1041,6 +1075,41 @@ fn paint_fold_arrow(line: &LineLayout, folded: bool, text_left: Pixels, window: 
     }
 }
 
+/// Where a list row's marker is shown as a bullet, in its display text.
+fn bullet_at(display: &DisplayLine, list: ListLine, active: bool) -> Option<usize> {
+    let marker = display.display_offset(list.indent);
+    (list.item && !active && display.text[marker..].starts_with(BULLET)).then_some(marker)
+}
+
+/// A faint guide for each list the row's list is in, and its bullet: a dot, then a
+/// ring, then a square, level by level.
+fn paint_list_marks(line: &LineLayout, list: ListLine, left: Pixels, step: Pixels, window: &mut Window) {
+    let font_size = line.style.font_size;
+    for level in 0..list.depth.saturating_sub(1) {
+        let x = left + step * level as f32 + font_size * LIST_GUIDE;
+        window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(1.), line.bottom)), color(theme::BORDER)));
+    }
+    let Some(center) = line.bullet.map(|center| line.text_origin + center) else {
+        return;
+    };
+    let accent = color(theme::ACCENT);
+    let radius = font_size * 0.2;
+    let round = Bounds::centered_at(center, size(radius * 2., radius * 2.));
+    match list.depth.saturating_sub(1) % 3 {
+        0 => window.paint_quad(fill(round, accent).corner_radii(radius)),
+        1 => window.paint_quad(
+            fill(round, gpui::transparent_black())
+                .corner_radii(radius)
+                .border_widths((font_size * 0.08).max(px(1.)))
+                .border_color(accent),
+        ),
+        _ => {
+            let side = font_size * 0.3;
+            window.paint_quad(fill(Bounds::centered_at(center, size(side, side)), accent).corner_radii(px(1.)));
+        }
+    }
+}
+
 fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut App) {
     if let Some((title, origin, line_height)) = &layout.title {
         let _ = title.paint(*origin, *line_height, TextAlign::Left, None, window, cx);
@@ -1070,6 +1139,9 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
                 _ => color(theme::QUOTE_BAR),
             };
             window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(3.), line.bottom)), bar));
+        }
+        if let Some((list, left, step)) = line.list {
+            paint_list_marks(line, list, left, step, window);
         }
         for embed in &line.embeds {
             window.paint_quad(fill(embed.frame, color(theme::PANEL)));
