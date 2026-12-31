@@ -602,11 +602,13 @@ impl Editor {
             self.edit(range, INDENT, EditKind::Other, window, cx);
         } else {
             let buffer = self.document.buffer();
-            let edits = rows.map(|row| {
-                let start = buffer.line_start(row);
-                (start..start, INDENT.to_string())
-            });
-            self.document.edit_many(edits.collect());
+            let starts: Vec<usize> = rows.map(|row| buffer.line_start(row)).collect();
+            // A cursor at the head of a row goes after its new tab, or typing would go
+            // in front of it.
+            let selection = self.document.selection();
+            let past = |offset: usize| offset + starts.iter().filter(|&&start| start <= offset).count() * INDENT.len();
+            self.document.edit_many(starts.iter().map(|&start| (start..start, INDENT.to_string())).collect());
+            self.document.set_selection(Selection::new(past(selection.anchor), past(selection.head)));
             self.after_edit(window, cx);
         }
     }
@@ -1365,6 +1367,17 @@ mod tests {
             editor.document.set_selection(Selection::cursor(7));
             editor.paste(&Paste, window, cx);
             assert_eq!(editor.text(), "\tA\n\t\tB\nA\n\tB\nC");
+        });
+    }
+
+    #[gpui::test]
+    fn tab_on_an_empty_line_leaves_the_cursor_after_the_tab(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at_end("a\n", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.indent(&Indent, window, cx);
+            assert_eq!(editor.document.selection(), Selection::cursor(3));
+            editor.replace_text_in_range(None, "x", window, cx);
+            assert_eq!(editor.text(), "a\n\tx");
         });
     }
 }
