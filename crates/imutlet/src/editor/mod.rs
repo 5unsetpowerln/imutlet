@@ -647,19 +647,55 @@ impl Editor {
         self.document.set_selection(selection);
     }
 
+    /// The text of `range` for the clipboard, with the tabs before it on its first
+    /// line, which indent that line but are not in the text, so that a paste here
+    /// can keep the levels of its lines.
+    fn clipboard_item(&self, range: Range<usize>) -> ClipboardItem {
+        let buffer = self.document.buffer();
+        let row = buffer.row_for_offset(range.start);
+        let level = leading_tabs(&buffer.line(row)[..range.start - buffer.line_start(row)]);
+        ClipboardItem::new_string_with_json_metadata(self.document.text()[range].to_string(), level)
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let range = self.document.selection().range();
         if !range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.document.text()[range].to_string()));
+            cx.write_to_clipboard(self.clipboard_item(range));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.document.selection().range();
         if !range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.document.text()[range.clone()].to_string()));
+            cx.write_to_clipboard(self.clipboard_item(range.clone()));
             self.edit(range, "", EditKind::Other, window, cx);
         }
+    }
+
+    /// Pasted text with its lines at the level of the line it goes into. The first
+    /// line goes where the cursor is, without its own tabs when only tabs are before
+    /// the cursor; each line after it keeps its level relative to the first, which
+    /// was `copied` tabs deeper than its own tabs say; and the line the rest of the
+    /// cursor's line ends up on stays at its level.
+    fn at_level(&self, text: &str, at: usize, copied: usize) -> String {
+        let Some((first, rest)) = text.split_once('\n') else {
+            return text.to_string();
+        };
+        let buffer = self.document.buffer();
+        let row = buffer.row_for_offset(at);
+        let before = &buffer.line(row)[..at - buffer.line_start(row)];
+        let level = leading_tabs(before);
+        let base = copied + leading_tabs(first);
+        let mut result = String::from(if level == before.len() { &first[leading_tabs(first)..] } else { first });
+        let lines: Vec<&str> = rest.split('\n').collect();
+        for (index, line) in lines.iter().enumerate() {
+            let own = leading_tabs(line);
+            let tabs = if index + 1 == lines.len() && line.is_empty() { level } else { (level + own).saturating_sub(base) };
+            result.push('\n');
+            result.push_str(&INDENT.repeat(tabs));
+            result.push_str(&line[own..]);
+        }
+        result
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -673,8 +709,13 @@ impl Editor {
         if let Some(image) = image {
             cx.emit(EditorEvent::PasteImage(image));
         } else if let Some(text) = item.text() {
+            let copied = item.entries().iter().find_map(|entry| match entry {
+                ClipboardEntry::String(text) => text.metadata_json::<usize>(),
+                _ => None,
+            });
             let range = self.document.selection().range();
-            self.edit(range, &text.replace("\r\n", "\n"), EditKind::Other, window, cx);
+            let text = self.at_level(&text.replace("\r\n", "\n"), range.start, copied.unwrap_or(0));
+            self.edit(range, &text, EditKind::Other, window, cx);
         }
     }
 
@@ -1294,6 +1335,36 @@ mod tests {
             editor.document.set_selection(Selection::cursor(9));
             editor.indent(&Indent, window, cx);
             assert_eq!(editor.text(), "\tab\n```\nx\t\n```");
+        });
+    }
+
+    #[gpui::test]
+    fn pasted_lines_take_the_level_they_go_to(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at_end("\tA\n\tB\n\t", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            // Copied from after the tabs of a level-1 line, into a level-1 line.
+            editor.document.set_selection(Selection::new(1, 5));
+            editor.copy(&Copy, window, cx);
+            editor.document.set_selection(Selection::cursor(8));
+            editor.paste(&Paste, window, cx);
+            assert_eq!(editor.text(), "\tA\n\tB\n\tA\n\tB");
+        });
+        let (editor, cx) = editor_at_end("\t", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            // From elsewhere, each line keeps its own tabs on top of the level.
+            cx.write_to_clipboard(ClipboardItem::new_string("x\n\ty\nz".to_string()));
+            editor.paste(&Paste, window, cx);
+            assert_eq!(editor.text(), "\tx\n\t\ty\n\tz");
+        });
+        let (editor, cx) = editor_at_end("\tA\n\t\tB\nC", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            // Whole lines pasted at the head of a line one level up keep their shape
+            // from there, and the rest of the line keeps its level.
+            editor.document.set_selection(Selection::new(0, 7));
+            editor.copy(&Copy, window, cx);
+            editor.document.set_selection(Selection::cursor(7));
+            editor.paste(&Paste, window, cx);
+            assert_eq!(editor.text(), "\tA\n\t\tB\nA\n\tB\nC");
         });
     }
 }
