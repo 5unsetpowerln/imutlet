@@ -71,6 +71,16 @@ fn list_markers_and_task_boxes_become_glyphs() {
 }
 
 #[test]
+fn list_items_indented_with_tabs_get_their_markers() {
+    let text = "- top\n\t- nested\n\t\t1. third\n\t- [ ] task";
+    let analysis = analyze(text);
+    assert_eq!(shown(text, &analysis, 1).text, format!("\t{BULLET} nested"));
+    assert_eq!(shown(text, &analysis, 2).text, "\t\t1. third");
+    assert!(analysis.lines[2].spans.iter().any(|(range, style)| *range == (2..4) && *style == Style::LIST_MARKER));
+    assert_eq!(shown(text, &analysis, 3).text, format!("\t{TASK_OPEN} task"));
+}
+
+#[test]
 fn quotes_hide_their_prefix_and_keep_their_depth() {
     let text = "> quoted\n> > deeper";
     let analysis = analyze(text);

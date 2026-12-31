@@ -848,6 +848,12 @@ impl Analyzer<'_> {
     }
 
     fn list_item(&mut self, start: usize) {
+        // An item indented with tabs starts at (part of) its indentation, and with a
+        // single tab at the line break before it.
+        let after = self.text[start..].trim_start_matches([' ', '\t']);
+        let after = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n')).unwrap_or(after);
+        let after = after.trim_start_matches([' ', '\t']);
+        let start = self.text.len() - after.len();
         let row = self.row(start);
         let line = self.line_range(row);
         let rest = &self.text[start..line.end];
