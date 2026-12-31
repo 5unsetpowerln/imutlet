@@ -163,8 +163,13 @@ pub(super) struct LineLayout {
     fold: Option<bool>,
     /// How the row is drawn when it belongs to a table shown as a grid.
     table: Option<TableRow>,
-    /// The row's place in a list, where its list levels start and how far apart.
-    list: Option<(ListLine, Pixels, Pixels)>,
+    /// The left edge and width of the row's block: the text column, less the steps
+    /// the tabs at its head shift it.
+    left: Pixels,
+    width: Pixels,
+    /// Where the faint guides of the levels the row is indented in go: of its tabs,
+    /// then of the lists it is in.
+    guides: Vec<Pixels>,
     /// Where the bullet the row's marker is drawn as goes, from its text origin.
     bullet: Option<Point<Pixels>>,
     /// The language shown on an inactive opening fence.
@@ -205,8 +210,6 @@ pub(super) struct Layout {
     /// The version of the text it was made from: it says nothing about another.
     pub version: u64,
     pub bounds: Bounds<Pixels>,
-    pub text_left: Pixels,
-    pub text_width: Pixels,
     pub lines: Vec<LineLayout>,
     pub selection: Vec<Bounds<Pixels>>,
     pub marks: Vec<Bounds<Pixels>>,
@@ -242,7 +245,7 @@ impl Editor {
         let info = &self.analysis.lines[row];
         let mut hasher = DefaultHasher::new();
         self.document.buffer().line(row).hash(&mut hasher);
-        (active, kind_code(&info.kind), info.quote_depth, info.images.len(), info.list).hash(&mut hasher);
+        (active, kind_code(&info.kind), info.quote_depth, info.images.len(), info.list, info.indent).hash(&mut hasher);
         // Lines alike in text can differ in the syntax drawn around them.
         (info.property_row, info.spans.len(), info.hidden.len(), info.replacements.len()).hash(&mut hasher);
         f32::from(width).to_bits().hash(&mut hasher);
@@ -490,7 +493,7 @@ impl Editor {
         for line in &lines {
             let row_start = buffer.line_start(line.row);
             let row_end = row_start + buffer.line(line.row).len();
-            let width = text_width - line.style.indent;
+            let width = line.width - line.style.indent;
             let first_mark = self.marks.partition_point(|mark| mark.end <= row_start);
             for mark in self.marks[first_mark..].iter().take_while(|mark| mark.start <= row_end) {
                 if mark.is_empty() || mark.end <= row_start {
@@ -508,9 +511,15 @@ impl Editor {
                 selection_rects.extend(rects.into_iter().map(|rect| rect + line.text_origin));
             }
             if line.row == head_row && !self.reading {
-                let index = line.display.display_offset(selection.head - row_start);
+                let relative = selection.head - row_start;
+                let index = line.display.display_offset(relative);
                 if let Some(position) = line.caret_position(index) {
-                    let origin = line.text_origin + position;
+                    let mut origin = line.text_origin + position;
+                    // Among the tabs that indent the row, a step left for each tab after it.
+                    let tabs = usize::from(self.analysis.lines[line.row].indent.tabs);
+                    if relative < tabs {
+                        origin.x = line.left - indent_step() * (tabs - relative) as f32;
+                    }
                     cursor = Some(Bounds::new(origin, size(px(2.), line.line_height())));
                 }
             }
@@ -518,7 +527,7 @@ impl Editor {
 
         let title = title.map(|(shaped, line_height, _)| (shaped, point(text_left, bounds.top() + px(PADDING_Y) - self.scroll_y), line_height));
         let version = self.document.version();
-        Rc::new(Layout { version, bounds, text_left, text_width, lines, selection: selection_rects, marks: mark_rects, cursor, title })
+        Rc::new(Layout { version, bounds, lines, selection: selection_rects, marks: mark_rects, cursor, title })
     }
 
     fn layout_row(
@@ -531,6 +540,10 @@ impl Editor {
         window: &mut Window,
     ) -> LineLayout {
         let info = &self.analysis.lines[row];
+        // The tabs at the head of the row shift it, and all it draws, a step each.
+        let block_left = text_left;
+        let text_left = text_left + indent_step() * f32::from(info.indent.level);
+        let text_width = (text_width - indent_step() * f32::from(info.indent.level)).max(px(120.));
         // A drawing shown as its picture puts the picture where its first row was.
         let drawing = self.drawing_at(row).filter(|_| !active);
         let pictured = drawing.filter(|state| matches!(state, ImageState::Ready { .. }));
@@ -605,9 +618,19 @@ impl Editor {
                 bullet = Some(point((left.x + right.x) / 2., left.y + style.line_height / 2.));
             }
         }
+        let base = px(BASE_SIZE * theme::text_scale());
+        let mut guides: Vec<Pixels> =
+            (0..info.indent.level).map(|level| block_left + indent_step() * f32::from(level) + base * LIST_GUIDE).collect();
+        if let Some(list) = list {
+            let left = text_left + style.indent;
+            guides.extend((0..list.depth.saturating_sub(1)).map(|level| left + step * f32::from(level) + style.font_size * LIST_GUIDE));
+        }
         let mut line = LineLayout {
             row,
             active,
+            left: text_left,
+            width: text_width,
+            guides,
             top,
             bottom: top,
             text_origin,
@@ -619,7 +642,6 @@ impl Editor {
             callout: info.callout,
             fold: None,
             table: None,
-            list: list.map(|list| (list, text_left + style.indent, step)),
             bullet,
             label,
             images: Vec::new(),
@@ -864,11 +886,8 @@ impl Editor {
     /// The row whose fold arrow is at `position`.
     pub(super) fn fold_arrow_at(&self, position: Point<Pixels>) -> Option<usize> {
         let layout = self.current_layout()?;
-        let left = layout.text_left - px(FOLD_ARROW_LEFT + 4.);
-        if position.x < left || position.x > layout.text_left - px(2.) {
-            return None;
-        }
-        layout.lines.iter().find(|line| line.fold.is_some() && line.top <= position.y && position.y < line.bottom).map(|line| line.row)
+        let line = layout.lines.iter().find(|line| line.fold.is_some() && line.top <= position.y && position.y < line.bottom)?;
+        (line.left - px(FOLD_ARROW_LEFT + 4.) <= position.x && position.x <= line.left - px(2.)).then_some(line.row)
     }
 
     /// What lies under a point, in window coordinates, according to the last layout.
@@ -1081,18 +1100,22 @@ fn bullet_at(display: &DisplayLine, list: ListLine, active: bool) -> Option<usiz
     (list.item && !active && display.text[marker..].starts_with(BULLET)).then_some(marker)
 }
 
-/// A faint guide for each list the row's list is in, and its bullet, the same dot
+/// How far each tab at the head of a line shifts it: the step of a list level in body
+/// text, whatever the line's own size.
+fn indent_step() -> Pixels {
+    px(BASE_SIZE * theme::text_scale() * LIST_STEP)
+}
+
+/// A faint guide for each level the row is indented in, and its bullet, the same dot
 /// at every level.
-fn paint_list_marks(line: &LineLayout, list: ListLine, left: Pixels, step: Pixels, window: &mut Window) {
-    let font_size = line.style.font_size;
-    for level in 0..list.depth.saturating_sub(1) {
-        let x = left + step * level as f32 + font_size * LIST_GUIDE;
+fn paint_marks(line: &LineLayout, window: &mut Window) {
+    for &x in &line.guides {
         window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(1.), line.bottom)), color(theme::BORDER)));
     }
     let Some(center) = line.bullet.map(|center| line.text_origin + center) else {
         return;
     };
-    let radius = font_size * 0.2;
+    let radius = line.style.font_size * 0.2;
     let dot = Bounds::centered_at(center, size(radius * 2., radius * 2.));
     window.paint_quad(fill(dot, color(theme::ACCENT)).corner_radii(radius));
 }
@@ -1103,33 +1126,31 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
     }
     for line in &layout.lines {
         if let Some(folded) = line.fold {
-            paint_fold_arrow(line, folded, layout.text_left, window);
+            paint_fold_arrow(line, folded, line.left, window);
         }
-        let quote_left = layout.text_left + px(line.quote_depth as f32 * QUOTE_INDENT);
+        let quote_left = line.left + px(line.quote_depth as f32 * QUOTE_INDENT);
         if line.style.code_background {
-            let block = Bounds::from_corners(point(quote_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
+            let block = Bounds::from_corners(point(quote_left, line.top), point(line.left + line.width, line.bottom));
             window.paint_quad(fill(block, color(theme::CODE_BACKGROUND)));
         }
         if line.kind == LineKind::Frontmatter && !line.active {
-            let block = Bounds::from_corners(point(layout.text_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
+            let block = Bounds::from_corners(point(line.left, line.top), point(line.left + line.width, line.bottom));
             window.paint_quad(fill(block, color(theme::CODE_BACKGROUND)));
         }
         if let Some(callout) = line.callout {
             let hex = callout_color(callout.kind);
-            let block = Bounds::from_corners(point(layout.text_left, line.top), point(layout.text_left + layout.text_width, line.bottom));
+            let block = Bounds::from_corners(point(line.left, line.top), point(line.left + line.width, line.bottom));
             window.paint_quad(fill(block, theme::faded(hex, 0x1c)));
         }
         for depth in 0..line.quote_depth {
-            let x = layout.text_left + px(depth as f32 * QUOTE_INDENT + 2.);
+            let x = line.left + px(depth as f32 * QUOTE_INDENT + 2.);
             let bar = match line.callout {
                 Some(callout) if depth == 0 => color(callout_color(callout.kind)),
                 _ => color(theme::QUOTE_BAR),
             };
             window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(3.), line.bottom)), bar));
         }
-        if let Some((list, left, step)) = line.list {
-            paint_list_marks(line, list, left, step, window);
-        }
+        paint_marks(line, window);
         for embed in &line.embeds {
             window.paint_quad(fill(embed.frame, color(theme::PANEL)));
             let bar = Bounds::new(embed.frame.origin, size(px(3.), embed.frame.size.height));
@@ -1141,7 +1162,7 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
         }
         if line.kind == LineKind::Rule && !line.active {
             let y = (line.top + line.bottom) / 2.;
-            let rule = Bounds::from_corners(point(layout.text_left, y), point(layout.text_left + layout.text_width, y + px(1.)));
+            let rule = Bounds::from_corners(point(line.left, y), point(line.left + line.width, y + px(1.)));
             window.paint_quad(fill(rule, color(theme::BORDER)));
         }
         let _ = line.wrapped.paint_background(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
@@ -1167,7 +1188,7 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
             let _ = note.paint(*origin, px(NOTE_SIZE * LINE_SPACING), TextAlign::Left, None, window, cx);
         }
         if let Some(label) = &line.label {
-            let x = layout.text_left + layout.text_width - label.width() - px(10.);
+            let x = line.left + line.width - label.width() - px(10.);
             let _ = label.paint(point(x, line.top + px(3.)), px(16.), TextAlign::Left, None, window, cx);
         }
     }

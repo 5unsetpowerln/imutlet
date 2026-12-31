@@ -31,9 +31,11 @@ pub struct DisplayLine {
 }
 
 /// Builds what a line shows. An active line (one the cursor or selection is on)
-/// shows its source with the syntax dimmed; an inactive one hides or replaces it.
+/// shows its source with the syntax dimmed; an inactive one hides or replaces it. The
+/// tabs that indent a line are not shown on either: the line is drawn shifted instead.
 pub fn display_line(line: &str, info: &LineInfo, active: bool) -> DisplayLine {
-    let mut boundaries = vec![0, line.len()];
+    let tabs = usize::from(info.indent.tabs).min(line.len());
+    let mut boundaries = vec![0, tabs, line.len()];
     for (range, _) in &info.spans {
         boundaries.extend([range.start, range.end]);
     }
@@ -70,6 +72,10 @@ pub fn display_line(line: &str, info: &LineInfo, active: bool) -> DisplayLine {
             .filter(|(range, _)| range.start <= start && end <= range.end)
             .fold(Style::PLAIN, |style, (_, span)| style | *span);
         let display_start = text.len();
+        if end <= tabs {
+            pieces.push(Piece { display: display_start..display_start, source: start..end, kind: PieceKind::Hidden });
+            continue;
+        }
         if !active
             && let Some((range, glyph)) = info
                 .replacements

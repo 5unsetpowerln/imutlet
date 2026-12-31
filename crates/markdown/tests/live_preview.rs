@@ -74,10 +74,10 @@ fn list_markers_and_task_boxes_become_glyphs() {
 fn list_items_indented_with_tabs_get_their_markers() {
     let text = "- top\n\t- nested\n\t\t1. third\n\t- [ ] task";
     let analysis = analyze(text);
-    assert_eq!(shown(text, &analysis, 1).text, format!("\t{BULLET} nested"));
-    assert_eq!(shown(text, &analysis, 2).text, "\t\t1. third");
+    assert_eq!(shown(text, &analysis, 1).text, format!("{BULLET} nested"));
+    assert_eq!(shown(text, &analysis, 2).text, "1. third");
     assert!(analysis.lines[2].spans.iter().any(|(range, style)| *range == (2..4) && *style == Style::LIST_MARKER));
-    assert_eq!(shown(text, &analysis, 3).text, format!("\t{TASK_OPEN} task"));
+    assert_eq!(shown(text, &analysis, 3).text, format!("{TASK_OPEN} task"));
 }
 
 #[test]
@@ -289,7 +289,11 @@ fn lines_indented_with_tabs_read_as_notes_of_their_own() {
     let image = &analysis.lines[2].images[0];
     assert_eq!((image.source.as_str(), &line(text, 2)[image.range.clone()]), ("a.png", "![[a.png]]"));
     assert_eq!(analysis.lines[3].kind, LineKind::Heading(2));
-    assert_eq!(shown(text, &analysis, 3).text, "\tSub");
+    // The tabs are not shown, with the cursor on the line or not: it is drawn shifted.
+    assert_eq!(shown(text, &analysis, 3).text, "Sub");
+    let raw = raw(text, &analysis, 3);
+    assert_eq!(raw.text, "## Sub");
+    assert_eq!((raw.source_offset(0), raw.display_offset(0), raw.display_offset(1)), (1, 0, 0));
     // A rule under a paragraph one step left does not make the paragraph a heading.
     assert_eq!(analysis.lines[4].kind, LineKind::Text);
     assert_eq!(analysis.lines[5].kind, LineKind::Rule);
