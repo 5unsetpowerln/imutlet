@@ -20,7 +20,7 @@ use gpui::{
     ScrollEvent, UTF16Selection, Window, actions, div, prelude::*, px,
 };
 use imutlet_highlight::{Highlighter, Token};
-use imutlet_markdown::{Analysis, ListContinuation, analyze, continue_line};
+use imutlet_markdown::{Analysis, LineKind, ListContinuation, analyze, continue_line};
 use imutlet_text::{Document, EditKind, Selection, next_grapheme, next_word_end, prev_grapheme, prev_word_start};
 
 use element::{EditorElement, Layout};
@@ -84,7 +84,7 @@ actions!(
 const KEY_CONTEXT: &str = "Editor";
 /// The key context in reading view, where only keys that move and copy are bound.
 const READING_CONTEXT: &str = "EditorReading";
-const INDENT: &str = "    ";
+const INDENT: &str = "\t";
 
 /// A keystroke with the platform's primary modifier: cmd on macOS, ctrl elsewhere.
 /// (gpui's keymap parser does not take a "secondary-" prefix.)
@@ -523,10 +523,18 @@ impl Editor {
         self.goal_x = Some(goal_x);
     }
 
+    /// The end of the cursor's line, or its start: after the tabs that indent it, and
+    /// before them only from right after them.
     fn line_bound(&self, end: bool) -> usize {
         let buffer = self.document.buffer();
-        let range = buffer.line_range(buffer.row_for_offset(self.document.selection().head));
-        if end { range.end } else { range.start }
+        let head = self.document.selection().head;
+        let row = buffer.row_for_offset(head);
+        let range = buffer.line_range(row);
+        if end {
+            return range.end;
+        }
+        let text = range.start + leading_tabs(buffer.line(row));
+        if head == text { range.start } else { text }
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str, kind: EditKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -567,7 +575,13 @@ impl Editor {
             Some(ListContinuation::Prefix(prefix)) => {
                 self.edit(selection.range(), &format!("\n{prefix}"), EditKind::Other, window, cx);
             }
-            _ => self.edit(selection.range(), "\n", EditKind::Typing, window, cx),
+            _ => {
+                // Writing goes on at the level the line is indented to with tabs.
+                let start = selection.range().start;
+                let row = buffer.row_for_offset(start);
+                let tabs = leading_tabs(&buffer.line(row)[..start - buffer.line_start(row)]);
+                self.edit(selection.range(), &format!("\n{}", INDENT.repeat(tabs)), EditKind::Typing, window, cx);
+            }
         }
     }
 
@@ -577,26 +591,23 @@ impl Editor {
         buffer.row_for_offset(range.start)..buffer.row_for_offset(range.end) + 1
     }
 
-    fn is_list_item(line: &str) -> bool {
-        let trimmed = line.trim_start();
-        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-        trimmed.starts_with(['-', '*', '+']) && trimmed[1..].starts_with(' ')
-            || digits > 0 && trimmed[digits..].starts_with(['.', ')'])
-    }
-
+    /// A tab at the head of each selected row indents it as a whole, wherever the
+    /// cursor is in it; only in the code of a code block is a tab text at the cursor.
     fn indent(&mut self, _: &Indent, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_analysis();
         let rows = self.selected_rows();
-        let buffer = self.document.buffer();
-        if rows.len() > 1 || Self::is_list_item(buffer.line(rows.start)) {
+        let in_code = rows.len() == 1 && self.analysis.lines.get(rows.start).is_some_and(|line| line.kind == LineKind::Code);
+        if in_code {
+            let range = self.document.selection().range();
+            self.edit(range, INDENT, EditKind::Other, window, cx);
+        } else {
+            let buffer = self.document.buffer();
             let edits = rows.map(|row| {
                 let start = buffer.line_start(row);
                 (start..start, INDENT.to_string())
             });
             self.document.edit_many(edits.collect());
             self.after_edit(window, cx);
-        } else {
-            let range = self.document.selection().range();
-            self.edit(range, INDENT, EditKind::Other, window, cx);
         }
     }
 
@@ -1047,6 +1058,11 @@ impl EntityInputHandler for Editor {
     }
 }
 
+/// How many tabs a line starts with.
+fn leading_tabs(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b'\t').count()
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
@@ -1243,5 +1259,41 @@ mod tests {
             editor.document.selection().head
         });
         assert_eq!(head, 0);
+    }
+
+    #[gpui::test]
+    fn writing_goes_on_at_the_level_of_the_tabs(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at_end("\tabc", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.newline(&Newline, window, cx);
+            assert_eq!(editor.text(), "\tabc\n\t");
+            // An empty item ends, and its line stays at its level.
+            editor.replace_text_in_range(None, "- ", window, cx);
+            editor.newline(&Newline, window, cx);
+            assert_eq!(editor.text(), "\tabc\n\t");
+            editor.replace_text_in_range(None, "> q", window, cx);
+            editor.newline(&Newline, window, cx);
+            assert_eq!(editor.text(), "\tabc\n\t> q\n\t> ");
+        });
+    }
+
+    #[gpui::test]
+    fn tab_indents_the_line_and_home_stops_after_its_tabs(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at_end("ab\n```\nx\n```", cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.document.set_selection(Selection::cursor(1));
+            editor.indent(&Indent, window, cx);
+            assert_eq!(editor.text(), "\tab\n```\nx\n```");
+            assert_eq!(editor.document.selection().head, 2);
+            assert_eq!(editor.line_bound(false), 1);
+            editor.document.set_selection(Selection::cursor(1));
+            assert_eq!(editor.line_bound(false), 0);
+            editor.document.set_selection(Selection::cursor(0));
+            assert_eq!(editor.line_bound(false), 1);
+            // In code a tab is text at the cursor.
+            editor.document.set_selection(Selection::cursor(9));
+            editor.indent(&Indent, window, cx);
+            assert_eq!(editor.text(), "\tab\n```\nx\t\n```");
+        });
     }
 }

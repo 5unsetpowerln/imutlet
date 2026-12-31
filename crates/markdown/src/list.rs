@@ -11,9 +11,12 @@ pub enum ListContinuation {
 
 /// How a line continues on the next line, if it is a list item or a quote:
 /// the same indentation and bullet, the next number, an open task box for a task.
+/// The tabs at the head of the line indent it as a whole: they come before its quote
+/// and stay on the next line, also when an empty item ends.
 pub fn continue_line(line: &str) -> Option<ListContinuation> {
     let bytes = line.as_bytes();
-    let mut index = 0;
+    let tabs = bytes.iter().take_while(|&&b| b == b'\t').count();
+    let mut index = tabs;
     // Quote prefixes, possibly nested
     while index < bytes.len() && bytes[index] == b'>' {
         index += 1;
@@ -21,7 +24,7 @@ pub fn continue_line(line: &str) -> Option<ListContinuation> {
             index += 1;
         }
     }
-    let quote = &line[..index];
+    let quote = &line[tabs..index];
     let indent_len = bytes[index..].iter().take_while(|&&b| b == b' ' || b == b'\t').count();
     let indent = &line[index..index + indent_len];
     index += indent_len;
@@ -60,9 +63,9 @@ pub fn continue_line(line: &str) -> Option<ListContinuation> {
         return None;
     }
     if line[index..].trim().is_empty() {
-        return Some(ListContinuation::End(0..line.len()));
+        return Some(ListContinuation::End(tabs..line.len()));
     }
-    let mut prefix = format!("{quote}{indent}");
+    let mut prefix = format!("{}{quote}{indent}", &line[..tabs]);
     if let Some(marker) = marker {
         prefix.push_str(&marker);
     }
@@ -81,6 +84,16 @@ mod tests {
             ListContinuation::Prefix(prefix) => Some(prefix),
             ListContinuation::End(_) => None,
         }
+    }
+
+    #[test]
+    fn tabs_at_the_head_stay_on_the_next_line() {
+        assert_eq!(prefix("\t> quoted").as_deref(), Some("\t> "));
+        assert_eq!(prefix("\t\t- item").as_deref(), Some("\t\t- "));
+        assert_eq!(prefix("\t1. one").as_deref(), Some("\t2. "));
+        assert_eq!(continue_line("\t- "), Some(ListContinuation::End(1..3)));
+        assert_eq!(continue_line("\t> "), Some(ListContinuation::End(1..3)));
+        assert_eq!(continue_line("\tplain"), None);
     }
 
     #[test]
