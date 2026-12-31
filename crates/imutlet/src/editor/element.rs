@@ -1081,8 +1081,8 @@ fn bullet_at(display: &DisplayLine, list: ListLine, active: bool) -> Option<usiz
     (list.item && !active && display.text[marker..].starts_with(BULLET)).then_some(marker)
 }
 
-/// A faint guide for each list the row's list is in, and its bullet: a dot, then a
-/// ring, then a square, level by level.
+/// A faint guide for each list the row's list is in, and its bullet, the same dot
+/// at every level.
 fn paint_list_marks(line: &LineLayout, list: ListLine, left: Pixels, step: Pixels, window: &mut Window) {
     let font_size = line.style.font_size;
     for level in 0..list.depth.saturating_sub(1) {
@@ -1092,22 +1092,9 @@ fn paint_list_marks(line: &LineLayout, list: ListLine, left: Pixels, step: Pixel
     let Some(center) = line.bullet.map(|center| line.text_origin + center) else {
         return;
     };
-    let accent = color(theme::ACCENT);
     let radius = font_size * 0.2;
-    let round = Bounds::centered_at(center, size(radius * 2., radius * 2.));
-    match list.depth.saturating_sub(1) % 3 {
-        0 => window.paint_quad(fill(round, accent).corner_radii(radius)),
-        1 => window.paint_quad(
-            fill(round, gpui::transparent_black())
-                .corner_radii(radius)
-                .border_widths((font_size * 0.08).max(px(1.)))
-                .border_color(accent),
-        ),
-        _ => {
-            let side = font_size * 0.3;
-            window.paint_quad(fill(Bounds::centered_at(center, size(side, side)), accent).corner_radii(px(1.)));
-        }
-    }
+    let dot = Bounds::centered_at(center, size(radius * 2., radius * 2.));
+    window.paint_quad(fill(dot, color(theme::ACCENT)).corner_radii(radius));
 }
 
 fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut App) {
