@@ -890,10 +890,38 @@ impl Editor {
         // A table's last row reaches down over the bar that shows how far it is scrolled.
         let (line, table) = layout.lines.iter().find_map(|line| {
             let table = line.table.as_ref().filter(|table| table.overflow > px(0.))?;
-            let reach = if table.last { px(8.) } else { px(0.) };
+            let reach = if table.last { BAR_GAP * 2. + px(theme::scroll_bar_size()) } else { px(0.) };
             (line.top <= position.y && position.y < line.bottom + reach).then_some((line, table))
         })?;
         Some((self.analysis.lines[line.row].table?, table.overflow))
+    }
+
+    /// The scroll bars under the wide tables of the last layout.
+    fn table_bars(&self) -> Vec<TableBar> {
+        let Some(layout) = self.current_layout() else {
+            return Vec::new();
+        };
+        layout
+            .lines
+            .iter()
+            .filter_map(|line| {
+                let table = line.table.as_ref().filter(|table| table.last && table.overflow > px(0.))?;
+                Some(TableBar::under(self.analysis.lines[line.row].table?, line, table))
+            })
+            .collect()
+    }
+
+    /// The scroll bar of a wide table at `position`, a little beyond its edges.
+    pub(super) fn table_bar_at(&self, position: Point<Pixels>) -> Option<TableBar> {
+        self.table_bars().into_iter().find(|bar| {
+            let reach = point(px(BAR_REACH), px(BAR_REACH));
+            Bounds::from_corners(bar.bounds.origin - reach, bar.bounds.bottom_right() + reach).contains(&position)
+        })
+    }
+
+    /// The scroll bar of a table, when it is in the last layout.
+    pub(super) fn table_bar(&self, table: usize) -> Option<TableBar> {
+        self.table_bars().into_iter().find(|bar| bar.table == table)
     }
 
     /// The row whose fold arrow is at `position`.
@@ -1224,18 +1252,54 @@ fn table_room(line: &LineLayout, table: &TableRow) -> Bounds<Pixels> {
     Bounds::from_corners(point(line.text_origin.x, line.top), point(line.text_origin.x + table.room, line.bottom))
 }
 
+/// The space between a wide table and its scroll bar.
+const BAR_GAP: Pixels = px(2.);
+/// How far outside its scroll bar a press still takes it.
+const BAR_REACH: f32 = 3.;
+
+/// The scroll bar under a table wider than its room: the track as wide as the room,
+/// and the thumb for the part of the table in view.
+pub(super) struct TableBar {
+    pub table: usize,
+    pub bounds: Bounds<Pixels>,
+    overflow: Pixels,
+    scroll: Pixels,
+}
+
+impl TableBar {
+    fn under(table: usize, line: &LineLayout, row: &TableRow) -> TableBar {
+        let bounds = Bounds::new(point(line.text_origin.x, line.bottom + BAR_GAP), size(row.room, px(theme::scroll_bar_size())));
+        TableBar { table, bounds, overflow: row.overflow, scroll: row.scroll }
+    }
+
+    /// The left edge and width of the thumb.
+    pub fn thumb(&self) -> (Pixels, Pixels) {
+        let room = self.bounds.size.width;
+        let whole = room + self.overflow;
+        (self.bounds.left() + room * (self.scroll / whole), room * (room / whole))
+    }
+
+    /// How far the table is scrolled with the thumb's left edge at `x`.
+    pub fn scroll_for(&self, x: Pixels) -> Pixels {
+        let room = self.bounds.size.width;
+        ((room + self.overflow) * ((x - self.bounds.left()) / room)).max(px(0.)).min(self.overflow)
+    }
+}
+
 /// The borders and header band of a table row drawn as a grid, cut off at the
-/// table's room, and under a wide table's last row how far it is scrolled.
+/// table's room, and under a wide table's last row its scroll bar.
 fn paint_table_row(line: &LineLayout, table: &TableRow, window: &mut Window) {
     if table.delimiter || table.edges.len() < 2 {
         return;
     }
     window.with_content_mask(Some(ContentMask { bounds: table_room(line, table) }), |window| paint_grid(line, table, window));
     if table.last && table.overflow > px(0.) {
-        let whole = table.room + table.overflow;
-        let left = line.text_origin.x + table.room * (table.scroll / whole);
-        let thumb = Bounds::new(point(left, line.bottom + px(2.)), size(table.room * (table.room / whole), px(4.)));
-        window.paint_quad(fill(thumb, color(theme::BORDER)).corner_radii(px(2.)));
+        let bar = TableBar::under(0, line, table);
+        let radius = bar.bounds.size.height / 2.;
+        window.paint_quad(fill(bar.bounds, theme::faded(theme::BORDER, 0x50)).corner_radii(radius));
+        let (left, width) = bar.thumb();
+        let thumb = Bounds::new(point(left, bar.bounds.top()), size(width, bar.bounds.size.height));
+        window.paint_quad(fill(thumb, color(theme::BORDER)).corner_radii(radius));
     }
 }
 

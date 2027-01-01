@@ -1,5 +1,6 @@
-//! The app's own settings, kept on this computer whatever vault is open: the theme
-//! and the size of a note's text. Settings of a vault live in the vault.
+//! The app's own settings, kept on this computer whatever vault is open: the theme,
+//! the size of a note's text and of the scroll bars in a note. Settings of a vault
+//! live in the vault.
 
 use std::path::PathBuf;
 
@@ -14,6 +15,9 @@ pub struct AppSettings {
     pub theme: String,
     /// The size of a note's body text, in pixels.
     pub font_size: f32,
+    /// How thick a scroll bar in a note is, as under a table wider than the text, in
+    /// pixels.
+    pub scroll_bar_size: f32,
     /// Vaults opened lately, the latest first.
     pub recent_vaults: Vec<RecentVault>,
     /// Keys set for commands, by the command's action name, over the defaults. An
@@ -35,11 +39,20 @@ const RECENT_VAULTS: usize = 20;
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { theme: theme::DEFAULT_THEME.to_string(), font_size: DEFAULT_FONT_SIZE, recent_vaults: Vec::new(), hotkeys: Default::default() }
+        AppSettings {
+            theme: theme::DEFAULT_THEME.to_string(),
+            font_size: DEFAULT_FONT_SIZE,
+            scroll_bar_size: DEFAULT_SCROLL_BAR_SIZE,
+            recent_vaults: Vec::new(),
+            hotkeys: Default::default(),
+        }
     }
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 16.;
+pub const DEFAULT_SCROLL_BAR_SIZE: f32 = 8.;
+/// The thinnest and thickest a scroll bar in a note can be set to.
+pub const SCROLL_BAR_SIZES: (f32, f32) = (4., 24.);
 
 /// Where the settings of the app go on this OS.
 pub(crate) fn config_dir() -> Option<PathBuf> {
@@ -86,7 +99,19 @@ impl AppSettings {
     /// the default one shown, and is told of.
     pub fn apply(&self) -> Result<(), String> {
         theme::set_text_scale(self.font_size / DEFAULT_FONT_SIZE);
+        theme::set_scroll_bar_size(self.scroll_bar_size.clamp(SCROLL_BAR_SIZES.0, SCROLL_BAR_SIZES.1));
         theme::select(&self.theme)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_written_before_a_setting_existed_get_its_default() {
+        let settings: AppSettings = serde_json::from_str(r#"{"theme":"Tomorrow","font_size":18}"#).unwrap();
+        assert_eq!((settings.font_size, settings.scroll_bar_size), (18., DEFAULT_SCROLL_BAR_SIZE));
+    }
 }

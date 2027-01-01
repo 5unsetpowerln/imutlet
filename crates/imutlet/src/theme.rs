@@ -205,6 +205,8 @@ static CURRENT: RwLock<Option<Arc<Theme>>> = RwLock::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The size of a note's text relative to the default, as f32 bits.
 static TEXT_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// How thick a scroll bar in a note is, in pixels, as f32 bits (8 to start with).
+static SCROLL_BAR_SIZE: AtomicU32 = AtomicU32::new(0x4100_0000);
 
 /// Shows the theme of a name, or the default one when there is none of that name.
 pub fn select(name: &str) -> Result<(), String> {
@@ -236,6 +238,15 @@ pub fn text_scale() -> f32 {
 
 pub fn set_text_scale(scale: f32) {
     TEXT_SCALE.store(scale.clamp(0.5, 2.5).to_bits(), Ordering::Relaxed);
+}
+
+/// How thick a scroll bar in a note is, in pixels.
+pub fn scroll_bar_size() -> f32 {
+    f32::from_bits(SCROLL_BAR_SIZE.load(Ordering::Relaxed))
+}
+
+pub fn set_scroll_bar_size(size: f32) {
+    SCROLL_BAR_SIZE.store(size.to_bits(), Ordering::Relaxed);
 }
 
 fn value(slot: Slot) -> u32 {

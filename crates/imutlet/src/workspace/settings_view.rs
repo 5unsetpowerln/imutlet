@@ -151,6 +151,21 @@ impl Workspace {
                 this.change_app_settings(|settings| settings.font_size = (settings.font_size + 1.).min(32.), window, cx)
             })))
             .into_any_element();
+        let bar = self.app_settings.scroll_bar_size;
+        let (thinnest, thickest) = crate::settings::SCROLL_BAR_SIZES;
+        let bar_control = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(choice("scroll-bar-thinner".into(), "\u{2212}".into(), false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.change_app_settings(|settings| settings.scroll_bar_size = (settings.scroll_bar_size - 2.).max(thinnest), window, cx)
+            })))
+            .child(div().w(px(36.)).flex().justify_center().text_size(px(13.)).child(format!("{bar}")))
+            .child(choice("scroll-bar-thicker".into(), "+".into(), false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.change_app_settings(|settings| settings.scroll_bar_size = (settings.scroll_bar_size + 2.).min(thickest), window, cx)
+            })))
+            .into_any_element();
         let input = |input: &Entity<TextInput>| div().w(px(220.)).child(input.clone()).into_any_element();
         let body = div()
             .flex()
@@ -159,6 +174,7 @@ impl Workspace {
             .child(heading("Appearance (this computer)"))
             .child(theme_control)
             .child(row("Font size", size_control))
+            .child(row("Scroll bar size", bar_control))
             .child(heading("Keys (this computer)"))
             .child(row(
                 "Hotkeys",

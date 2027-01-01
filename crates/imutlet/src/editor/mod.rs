@@ -245,6 +245,8 @@ pub struct Editor {
     table_columns: HashMap<usize, table::TableColumns>,
     /// How far each table wider than the column is scrolled sideways.
     table_scroll: HashMap<usize, Pixels>,
+    /// The table whose scroll bar is being dragged, and where on its thumb it was taken.
+    bar_drag: Option<(usize, Pixels)>,
     last_layout: Option<Rc<Layout>>,
     images: HashMap<String, ImageState>,
     /// Pictures of the note's drawings (Mermaid diagrams, display math), by
@@ -297,6 +299,7 @@ impl Editor {
             heights: HashMap::new(),
             table_columns: HashMap::new(),
             table_scroll: HashMap::new(),
+            bar_drag: None,
             last_layout: None,
             images: HashMap::new(),
             drawings: HashMap::new(),
@@ -730,6 +733,16 @@ impl Editor {
             self.toggle_fold(row, window, cx);
             return;
         }
+        // A wide table's scroll bar is taken by its thumb, or the thumb comes under the
+        // pointer from elsewhere on the bar.
+        if let Some(bar) = self.table_bar_at(event.position) {
+            let (left, width) = bar.thumb();
+            let grab = if left <= event.position.x && event.position.x < left + width { event.position.x - left } else { width / 2. };
+            self.table_scroll.insert(bar.table, bar.scroll_for(event.position.x - grab));
+            self.bar_drag = Some((bar.table, grab));
+            cx.notify();
+            return;
+        }
         let Some(hit) = self.hit(event.position) else {
             return;
         };
@@ -789,6 +802,15 @@ impl Editor {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((table, grab)) = self.bar_drag
+            && event.pressed_button == Some(MouseButton::Left)
+        {
+            if let Some(bar) = self.table_bar(table) {
+                self.table_scroll.insert(table, bar.scroll_for(event.position.x - grab));
+                cx.notify();
+            }
+            return;
+        }
         if self.selecting
             && event.pressed_button == Some(MouseButton::Left)
             && let Some(hit) = self.hit(event.position)
@@ -809,6 +831,7 @@ impl Editor {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
+        self.bar_drag = None;
     }
 
     /// Tells the input method where the text is whenever a layout moves it. The
