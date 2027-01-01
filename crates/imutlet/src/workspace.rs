@@ -356,8 +356,11 @@ struct Row {
     open: bool,
 }
 
-/// The height of a row of the file tree.
+/// The height of a row of the file tree whose name takes one line; a longer name
+/// wraps and makes its row taller.
 const TREE_ROW: f32 = 26.;
+/// The height of a line of a name in the file tree, and the space above the first.
+const TREE_LINE: f32 = 18.;
 /// Where the rows of the top of the vault start.
 const TREE_LEFT: f32 = 12.;
 /// How much further right each level of folders starts.
@@ -374,8 +377,9 @@ impl Row {
 
     /// The faint lines that join open folders to their entries, as the replies of
     /// a comment are joined to it: the line of each folder above that goes on past
-    /// this row, the bend from the line of this row's folder into it, and under an
-    /// open folder's icon the start of its own line.
+    /// this row, the bend from the line of this row's folder into its first line,
+    /// and under an open folder's icon the start of its own line. The straight lines
+    /// run the whole height of the row, however many lines its name wraps to.
     fn guides(&self) -> Vec<gpui::AnyElement> {
         let line = theme::faded(theme::MUTED, 0x70);
         let middle = TREE_ROW / 2.;
@@ -757,7 +761,13 @@ impl Workspace {
             let expanded = self.expanded.contains(&row.path);
             let icon = row.is_dir.then(|| {
                 let shape = if expanded { crate::ui::icons::FOLDER_OPEN } else { crate::ui::icons::FOLDER };
-                gpui::svg().data(shape).flex_none().size(px(TREE_ICON)).mr(px(6.)).text_color(color(theme::MUTED))
+                gpui::svg()
+                    .data(shape)
+                    .flex_none()
+                    .size(px(TREE_ICON))
+                    .mt(px((TREE_LINE - TREE_ICON) / 2.))
+                    .mr(px(6.))
+                    .text_color(color(theme::MUTED))
             });
             let muted = !row.is_dir && !row.name.ends_with(".md");
             let name = if row.is_dir { row.name.clone() } else { row.name.trim_end_matches(".md").to_string() };
@@ -769,18 +779,21 @@ impl Workspace {
                 .relative()
                 .flex()
                 .flex_row()
-                .items_center()
-                .h(px(TREE_ROW))
+                .items_start()
+                .min_h(px(TREE_ROW))
+                .pt(px((TREE_ROW - TREE_LINE) / 2.))
+                .pb(px((TREE_ROW - TREE_LINE) / 2.))
                 .pl(px(TREE_LEFT + row.depth as f32 * TREE_STEP))
                 .pr(px(8.))
                 .text_size(px(13.))
+                .line_height(px(TREE_LINE))
                 .cursor_pointer()
                 .text_color(color(if muted { theme::MUTED } else { theme::TEXT }))
                 .hover(|style| style.bg(color(theme::SURFACE)))
                 .when(selected, |style| style.bg(color(theme::BORDER)))
                 .children(row.guides())
                 .children(icon)
-                .child(div().overflow_hidden().whitespace_nowrap().child(name.clone()))
+                .child(div().flex_1().min_w(px(0.)).child(name.clone()))
                 .on_mouse_down(MouseButton::Right, self.menu_listener(Some((row.path.clone(), is_dir)), cx))
                 .on_drag(DraggedEntry { path: row.path.clone(), name: name.clone() }, |entry, _, _, cx| {
                     cx.new(|_| DragPreview::new(entry.name.clone()))
