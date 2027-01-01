@@ -243,6 +243,8 @@ pub struct Editor {
     heights: HashMap<u64, Pixels>,
     /// Column widths of the tables drawn as grids, by table.
     table_columns: HashMap<usize, table::TableColumns>,
+    /// How far each table wider than the column is scrolled sideways.
+    table_scroll: HashMap<usize, Pixels>,
     last_layout: Option<Rc<Layout>>,
     images: HashMap<String, ImageState>,
     /// Pictures of the note's drawings (Mermaid diagrams, display math), by
@@ -294,6 +296,7 @@ impl Editor {
             title: None,
             heights: HashMap::new(),
             table_columns: HashMap::new(),
+            table_scroll: HashMap::new(),
             last_layout: None,
             images: HashMap::new(),
             drawings: HashMap::new(),
@@ -833,7 +836,20 @@ impl Editor {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(px(24.));
+        let mut delta = event.delta.pixel_delta(px(24.));
+        // Shift turns a wheel sideways.
+        if event.modifiers.shift && delta.x == px(0.) {
+            delta = gpui::point(delta.y, px(0.));
+        }
+        // Mostly sideways over a table wider than the column, the table moves.
+        if delta.x.abs() > delta.y.abs()
+            && let Some((table, overflow)) = self.wide_table_at(event.position)
+        {
+            let scroll = self.table_scroll.entry(table).or_default();
+            *scroll = (*scroll - delta.x).max(px(0.)).min(overflow);
+            cx.notify();
+            return;
+        }
         self.scroll_y = (self.scroll_y - delta.y).max(px(0.));
         cx.notify();
     }

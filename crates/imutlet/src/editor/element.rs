@@ -650,7 +650,7 @@ impl Editor {
         };
         line.bottom = text_origin.y + line.text_height() + style.pad_bottom;
         if !active && info.table.is_some() {
-            line.table = self.table_row(row, &style, window);
+            line.table = self.table_row(row, &style, text_width - style.indent, window);
             if line.table.is_some() {
                 line.bottom = text_origin.y + style.line_height + style.pad_bottom;
                 return line;
@@ -881,6 +881,19 @@ impl Editor {
     /// layout holds rows and offsets of the old text.
     fn current_layout(&self) -> Option<&Rc<Layout>> {
         self.last_layout.as_ref().filter(|layout| layout.version == self.document.version())
+    }
+
+    /// The table drawn as a grid at `position`, when it is wider than its room, and
+    /// how much wider.
+    pub(super) fn wide_table_at(&self, position: Point<Pixels>) -> Option<(usize, Pixels)> {
+        let layout = self.current_layout()?;
+        // A table's last row reaches down over the bar that shows how far it is scrolled.
+        let (line, table) = layout.lines.iter().find_map(|line| {
+            let table = line.table.as_ref().filter(|table| table.overflow > px(0.))?;
+            let reach = if table.last { px(8.) } else { px(0.) };
+            (line.top <= position.y && position.y < line.bottom + reach).then_some((line, table))
+        })?;
+        Some((self.analysis.lines[line.row].table?, table.overflow))
     }
 
     /// The row whose fold arrow is at `position`.
@@ -1175,9 +1188,12 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
     }
     for line in &layout.lines {
         if let Some(table) = &line.table {
-            for (x, cell) in &table.cells {
-                let _ = cell.paint(point(line.text_origin.x + *x, line.text_origin.y), line.line_height(), TextAlign::Left, None, window, cx);
-            }
+            window.with_content_mask(Some(ContentMask { bounds: table_room(line, table) }), |window| {
+                for (x, cell) in &table.cells {
+                    let origin = point(line.text_origin.x + *x - table.scroll, line.text_origin.y);
+                    let _ = cell.paint(origin, line.line_height(), TextAlign::Left, None, window, cx);
+                }
+            });
             continue;
         }
         let _ = line.wrapped.paint(line.text_origin, line.line_height(), TextAlign::Left, None, window, cx);
@@ -1203,20 +1219,37 @@ fn paint_layout(layout: &Layout, focused: bool, window: &mut Window, cx: &mut Ap
     }
 }
 
-/// The borders and header band of a table row drawn as a grid.
+/// Where a table row is shown: its row, as wide as the table's room.
+fn table_room(line: &LineLayout, table: &TableRow) -> Bounds<Pixels> {
+    Bounds::from_corners(point(line.text_origin.x, line.top), point(line.text_origin.x + table.room, line.bottom))
+}
+
+/// The borders and header band of a table row drawn as a grid, cut off at the
+/// table's room, and under a wide table's last row how far it is scrolled.
 fn paint_table_row(line: &LineLayout, table: &TableRow, window: &mut Window) {
     if table.delimiter || table.edges.len() < 2 {
         return;
     }
-    let left = line.text_origin.x + table.edges[0];
-    let right = line.text_origin.x + table.edges[table.edges.len() - 1];
+    window.with_content_mask(Some(ContentMask { bounds: table_room(line, table) }), |window| paint_grid(line, table, window));
+    if table.last && table.overflow > px(0.) {
+        let whole = table.room + table.overflow;
+        let left = line.text_origin.x + table.room * (table.scroll / whole);
+        let thumb = Bounds::new(point(left, line.bottom + px(2.)), size(table.room * (table.room / whole), px(4.)));
+        window.paint_quad(fill(thumb, color(theme::BORDER)).corner_radii(px(2.)));
+    }
+}
+
+fn paint_grid(line: &LineLayout, table: &TableRow, window: &mut Window) {
+    let origin = line.text_origin.x - table.scroll;
+    let left = origin + table.edges[0];
+    let right = origin + table.edges[table.edges.len() - 1];
     if table.header {
         window.paint_quad(fill(Bounds::from_corners(point(left, line.top), point(right, line.bottom)), color(theme::SURFACE)));
         window.paint_quad(fill(Bounds::from_corners(point(left, line.top), point(right, line.top + px(1.))), color(theme::BORDER)));
     }
     window.paint_quad(fill(Bounds::from_corners(point(left, line.bottom - px(1.)), point(right, line.bottom)), color(theme::BORDER)));
     for edge in &table.edges {
-        let x = line.text_origin.x + *edge;
+        let x = origin + *edge;
         window.paint_quad(fill(Bounds::from_corners(point(x, line.top), point(x + px(1.), line.bottom)), color(theme::BORDER)));
     }
 }

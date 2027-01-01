@@ -30,6 +30,14 @@ pub(super) struct TableRow {
     pub cells: Vec<(Pixels, ShapedLine)>,
     pub header: bool,
     pub delimiter: bool,
+    /// The width the table is shown in; it is drawn cut off at its right.
+    pub room: Pixels,
+    /// How much wider than `room` the table is, and how far it is scrolled sideways.
+    pub overflow: Pixels,
+    pub scroll: Pixels,
+    /// Whether it is the table's last row, under which a wide table shows how far it
+    /// is scrolled.
+    pub last: bool,
 }
 
 /// The cells of a table row: the text between unescaped pipes, without the outer
@@ -142,8 +150,9 @@ impl Editor {
         self.table_columns.insert(table, TableColumns { key, widths: Rc::new(widths) });
     }
 
-    /// How a row of a table that shows as a grid is drawn, once the table is measured.
-    pub(super) fn table_row(&self, row: usize, style: &RowStyle, window: &mut Window) -> Option<TableRow> {
+    /// How a row of a table that shows as a grid in `room` is drawn, once the table is
+    /// measured.
+    pub(super) fn table_row(&self, row: usize, style: &RowStyle, room: Pixels, window: &mut Window) -> Option<TableRow> {
         let info = &self.analysis.lines[row];
         let table = info.table?;
         let block = &self.analysis.tables[table];
@@ -170,7 +179,10 @@ impl Editor {
                 })
                 .collect()
         };
-        Some(TableRow { edges, cells, header: *block.rows.start() == row, delimiter })
+        // The last border is a pixel wide.
+        let overflow = (*edges.last().unwrap_or(&px(0.)) + px(1.) - room).max(px(0.));
+        let scroll = self.table_scroll.get(&table).copied().unwrap_or_default().max(px(0.)).min(overflow);
+        Some(TableRow { edges, cells, header: *block.rows.start() == row, delimiter, room, overflow, scroll, last: *block.rows.end() == row })
     }
 }
 
