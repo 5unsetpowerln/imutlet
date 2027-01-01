@@ -349,6 +349,69 @@ struct Row {
     name: String,
     depth: usize,
     is_dir: bool,
+    /// For this row and each folder above it below the vault's top, whether more
+    /// entries of the same folder come after it: where the lines of the folders go on.
+    more: Vec<bool>,
+    /// An open folder with entries shown under it.
+    open: bool,
+}
+
+/// The height of a row of the file tree.
+const TREE_ROW: f32 = 26.;
+/// Where the rows of the top of the vault start.
+const TREE_LEFT: f32 = 12.;
+/// How much further right each level of folders starts.
+const TREE_STEP: f32 = 22.;
+const TREE_ICON: f32 = 14.;
+/// The radius where a folder's line bends into one of its entries.
+const TREE_BEND: f32 = 7.;
+
+impl Row {
+    /// Where the line of the folder at `depth` runs down, under its icon.
+    fn line_x(depth: usize) -> f32 {
+        TREE_LEFT + depth as f32 * TREE_STEP + (TREE_ICON / 2. - 0.5).floor()
+    }
+
+    /// The faint lines that join open folders to their entries, as the replies of
+    /// a comment are joined to it: the line of each folder above that goes on past
+    /// this row, the bend from the line of this row's folder into it, and under an
+    /// open folder's icon the start of its own line.
+    fn guides(&self) -> Vec<gpui::AnyElement> {
+        let line = theme::faded(theme::MUTED, 0x70);
+        let middle = TREE_ROW / 2.;
+        let down = |x: f32, top: f32| div().absolute().left(px(x)).top(px(top)).bottom(px(0.)).w(px(1.)).bg(line).into_any_element();
+        let mut guides = Vec::new();
+        let Some((own, above)) = self.more.split_last() else {
+            return guides;
+        };
+        for (depth, more) in above.iter().enumerate() {
+            if *more {
+                guides.push(down(Row::line_x(depth), 0.));
+            }
+        }
+        let x = Row::line_x(self.depth - 1);
+        let end = TREE_LEFT + self.depth as f32 * TREE_STEP - 2.;
+        guides.push(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(0.))
+                .w(px(end - x))
+                .h(px(middle + 0.5))
+                .border_l_1()
+                .border_b_1()
+                .border_color(line)
+                .rounded_bl(px(TREE_BEND))
+                .into_any_element(),
+        );
+        if *own {
+            guides.push(down(x, middle - TREE_BEND));
+        }
+        if self.open {
+            guides.push(down(Row::line_x(self.depth), middle + TREE_ICON / 2. + 2.));
+        }
+        guides
+    }
 }
 
 pub struct Workspace {
@@ -647,20 +710,28 @@ impl Workspace {
 
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        self.push_rows("", 0, &mut rows);
+        self.push_rows("", 0, &[], &mut rows);
         rows
     }
 
-    fn push_rows(&self, dir: &str, depth: usize, rows: &mut Vec<Row>) {
-        let Some(entries) = self.listings.get(dir) else {
-            return;
-        };
-        for entry in entries.iter().filter(|entry| !entry.name.starts_with('.')) {
+    /// The entries of a folder shown in the tree, without hidden ones.
+    fn shown_entries(&self, dir: &str) -> Vec<&Entry> {
+        self.listings.get(dir).map(|entries| entries.iter().filter(|entry| !entry.name.starts_with('.')).collect()).unwrap_or_default()
+    }
+
+    fn push_rows(&self, dir: &str, depth: usize, more: &[bool], rows: &mut Vec<Row>) {
+        let entries = self.shown_entries(dir);
+        for (index, entry) in entries.iter().enumerate() {
             let path = join(dir, &entry.name);
             let expanded = entry.is_dir && self.expanded.contains(&path);
-            rows.push(Row { path: path.clone(), name: entry.name.clone(), depth, is_dir: entry.is_dir });
+            let mut more = more.to_vec();
+            if depth > 0 {
+                more.push(index + 1 < entries.len());
+            }
+            let open = expanded && !self.shown_entries(&path).is_empty();
+            rows.push(Row { path: path.clone(), name: entry.name.clone(), depth, is_dir: entry.is_dir, more: more.clone(), open });
             if expanded {
-                self.push_rows(&path, depth + 1, rows);
+                self.push_rows(&path, depth + 1, &more, rows);
             }
         }
     }
@@ -684,11 +755,10 @@ impl Workspace {
         let rows = self.rows().into_iter().map(|row| {
             let selected = open == Some(row.path.as_str());
             let expanded = self.expanded.contains(&row.path);
-            let icon = match (row.is_dir, expanded) {
-                (true, true) => "\u{25be} ",
-                (true, false) => "\u{25b8} ",
-                (false, _) => "",
-            };
+            let icon = row.is_dir.then(|| {
+                let shape = if expanded { crate::ui::icons::FOLDER_OPEN } else { crate::ui::icons::FOLDER };
+                gpui::svg().data(shape).flex_none().size(px(TREE_ICON)).mr(px(6.)).text_color(color(theme::MUTED))
+            });
             let muted = !row.is_dir && !row.name.ends_with(".md");
             let name = if row.is_dir { row.name.clone() } else { row.name.trim_end_matches(".md").to_string() };
             let path = row.path.clone();
@@ -696,15 +766,21 @@ impl Workspace {
             let is_dir = row.is_dir;
             div()
                 .id(SharedString::from(row.path.clone()))
-                .pl(px(12. + row.depth as f32 * 14.))
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(TREE_ROW))
+                .pl(px(TREE_LEFT + row.depth as f32 * TREE_STEP))
                 .pr(px(8.))
-                .py(px(3.))
                 .text_size(px(13.))
                 .cursor_pointer()
                 .text_color(color(if muted { theme::MUTED } else { theme::TEXT }))
                 .hover(|style| style.bg(color(theme::SURFACE)))
                 .when(selected, |style| style.bg(color(theme::BORDER)))
-                .child(format!("{icon}{name}"))
+                .children(row.guides())
+                .children(icon)
+                .child(div().overflow_hidden().whitespace_nowrap().child(name.clone()))
                 .on_mouse_down(MouseButton::Right, self.menu_listener(Some((row.path.clone(), is_dir)), cx))
                 .on_drag(DraggedEntry { path: row.path.clone(), name: name.clone() }, |entry, _, _, cx| {
                     cx.new(|_| DragPreview::new(entry.name.clone()))
