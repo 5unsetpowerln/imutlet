@@ -125,6 +125,10 @@ fn ssh_command(target: &SshTarget, options: &SshOptions, remote_command: &str) -
             "ControlPersist=60",
         ]);
     }
+    // Without an answer to three keep-alives ten seconds apart, ssh gives up and
+    // ends, so a lost network is noticed instead of waiting on TCP. Options the
+    // user gave come first and win.
+    command.args(["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]);
     command.arg("--").arg(target.destination()).arg(remote_command);
     command
 }

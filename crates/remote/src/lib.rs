@@ -15,7 +15,7 @@ mod ssh;
 
 pub use client::{Client, RemoteFs};
 pub use ssh::{Askpass, SshOptions, SshTarget, connect as connect_ssh, home_dir as remote_home, shell_quote};
-pub use fs::{ChangeHandler, Entry, Error, FileData, Fs, LocalFs, Result, check_path};
+pub use fs::{ChangeHandler, DisconnectHandler, Entry, Error, FileData, Fs, LocalFs, Result, check_path};
 pub use proto::{Message, Request, Response, read_message, write_message};
 pub use server::{serve, serve_root};
 

@@ -99,6 +99,24 @@ fn client_and_server_over_pipes() {
 }
 
 #[test]
+fn the_end_of_a_connection_is_told_once() {
+    let (client_in, server_out) = std::io::pipe().unwrap();
+    let client = Client::from_streams(client_in, std::io::sink());
+    let (told, reasons) = mpsc::channel();
+    client.on_disconnect(Box::new(move |reason| told.send(reason).unwrap()));
+    assert!(reasons.recv_timeout(Duration::from_millis(200)).is_err(), "told before the end");
+    drop(server_out);
+    let reason = reasons.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(reason.contains("closed the connection"), "{reason}");
+    assert!(reasons.recv_timeout(Duration::from_millis(200)).is_err(), "told twice");
+    // Asked after the end, it is told at once.
+    let (told, reasons) = mpsc::channel();
+    client.on_disconnect(Box::new(move |reason| told.send(reason).unwrap()));
+    assert!(reasons.try_recv().unwrap().contains("closed the connection"));
+    assert!(matches!(client.request(Request::Watch), Err(Error::Disconnected(_))));
+}
+
+#[test]
 fn reading_a_watched_vault_is_not_a_change() {
     let dir = TempDir::new("watch-reads");
     std::fs::create_dir(dir.0.join("notes")).unwrap();

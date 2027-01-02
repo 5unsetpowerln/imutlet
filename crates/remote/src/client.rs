@@ -1,26 +1,38 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
-    ChangeHandler, Entry, Error, FileData, Fs, Message, PROTOCOL_VERSION, Request, Response, Result,
-    read_message, write_message,
+    ChangeHandler, DisconnectHandler, Entry, Error, FileData, Fs, Message, PROTOCOL_VERSION, Request, Response,
+    Result, read_message, write_message,
 };
 
 /// How long a request waits for its response before the connection is given up on.
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// How much of the server's (or ssh's) stderr is kept to explain a failure.
 const STDERR_KEPT: usize = 4096;
+/// How long the end of a connection waits for the last of the stderr of the process
+/// it talked to, which says why it ended.
+const STDERR_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct State {
     pending: HashMap<u64, mpsc::Sender<Response>>,
-    /// Why the connection ended, once it has.
+    /// Why the connection ended, once it has, with what the process wrote to stderr.
     closed: Option<String>,
+    /// Who is told when the connection ends.
+    on_disconnect: Option<DisconnectHandler>,
+}
+
+/// A reason a connection failed, with what the process on the other end wrote to
+/// its stderr.
+fn explain(reason: &str, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() { reason.to_string() } else { format!("{reason}\n{stderr}") }
 }
 
 /// One connection to a server. Requests may be made from any thread; each blocks
@@ -31,6 +43,8 @@ pub struct Client {
     next_id: AtomicU64,
     on_change: Arc<Mutex<Option<ChangeHandler>>>,
     stderr: Arc<Mutex<String>>,
+    /// Whether the stderr of the process is still being read.
+    stderr_open: Arc<AtomicBool>,
     child: Mutex<Option<Child>>,
 }
 
@@ -47,6 +61,8 @@ impl Client {
         let stderr = child.stderr.take().expect("stderr is piped");
         let client = Client::from_streams(stdout, stdin);
         let kept = client.stderr.clone();
+        let open = client.stderr_open.clone();
+        open.store(true, Ordering::Release);
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
                 let mut kept = kept.lock().unwrap();
@@ -58,6 +74,7 @@ impl Client {
                     kept.drain(..cut);
                 }
             }
+            open.store(false, Ordering::Release);
         });
         *client.child.lock().unwrap() = Some(child);
         Ok(client)
@@ -66,8 +83,12 @@ impl Client {
     pub fn from_streams(reader: impl Read + Send + 'static, writer: impl Write + Send + 'static) -> Client {
         let state = Arc::new(Mutex::new(State::default()));
         let on_change: Arc<Mutex<Option<ChangeHandler>>> = Arc::new(Mutex::new(None));
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_open = Arc::new(AtomicBool::new(false));
         let reader_state = state.clone();
         let reader_on_change = on_change.clone();
+        let reader_stderr = stderr.clone();
+        let reader_stderr_open = stderr_open.clone();
         thread::spawn(move || {
             let mut reader = BufReader::new(reader);
             let reason = loop {
@@ -88,28 +109,47 @@ impl Client {
                     Err(error) => break format!("reading from the server failed: {error}"),
                 }
             };
+            // A process that ended has usually just said why on its stderr.
+            let waited = Instant::now();
+            while reader_stderr_open.load(Ordering::Acquire) && waited.elapsed() < STDERR_WAIT {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let reason = explain(&reason, &reader_stderr.lock().unwrap());
             let mut state = reader_state.lock().unwrap();
-            state.closed = Some(reason);
+            state.closed = Some(reason.clone());
             // Dropping the senders wakes every waiting request.
             state.pending.clear();
+            let handler = state.on_disconnect.take();
+            drop(state);
+            if let Some(handler) = handler {
+                handler(reason);
+            }
         });
         Client {
             writer: Mutex::new(Box::new(writer)),
             state,
             next_id: AtomicU64::new(1),
             on_change,
-            stderr: Arc::new(Mutex::new(String::new())),
+            stderr,
+            stderr_open,
             child: Mutex::new(None),
         }
     }
 
     fn disconnected(&self, reason: String) -> Error {
-        let stderr = self.stderr.lock().unwrap();
-        let stderr = stderr.trim();
-        if stderr.is_empty() {
-            Error::Disconnected(reason)
-        } else {
-            Error::Disconnected(format!("{reason}\n{stderr}"))
+        Error::Disconnected(explain(&reason, &self.stderr.lock().unwrap()))
+    }
+
+    /// Calls `handler` once when the connection ends, with why, or at once if it
+    /// already has.
+    pub fn on_disconnect(&self, handler: DisconnectHandler) {
+        let mut state = self.state.lock().unwrap();
+        match state.closed.clone() {
+            Some(reason) => {
+                drop(state);
+                handler(reason);
+            }
+            None => state.on_disconnect = Some(handler),
         }
     }
 
@@ -119,8 +159,7 @@ impl Client {
         {
             let mut state = self.state.lock().unwrap();
             if let Some(reason) = state.closed.clone() {
-                drop(state);
-                return Err(self.disconnected(reason));
+                return Err(Error::Disconnected(reason));
             }
             state.pending.insert(id, sender);
         }
@@ -133,8 +172,10 @@ impl Client {
             Ok(Response::Error(error)) => Err(error),
             Ok(response) => Ok(response),
             Err(_) => {
-                let reason = self.state.lock().unwrap().closed.clone();
-                Err(self.disconnected(reason.unwrap_or_else(|| "the server did not answer in time".to_string())))
+                match self.state.lock().unwrap().closed.clone() {
+                    Some(reason) => Err(Error::Disconnected(reason)),
+                    None => Err(self.disconnected("the server did not answer in time".to_string())),
+                }
             }
         }
     }
@@ -241,5 +282,9 @@ impl Fs for RemoteFs {
             Response::Done => Ok(()),
             other => Err(unexpected(other)),
         }
+    }
+
+    fn on_disconnect(&self, handler: DisconnectHandler) {
+        self.client.on_disconnect(handler);
     }
 }

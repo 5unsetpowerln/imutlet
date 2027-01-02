@@ -54,6 +54,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Receives the vault-relative paths that changed.
 pub type ChangeHandler = Box<dyn Fn(Vec<String>) + Send + Sync>;
 
+/// Receives why the connection to a vault was lost.
+pub type DisconnectHandler = Box<dyn FnOnce(String) + Send>;
+
 /// The files of a vault. Paths are relative to the vault and separated by '/';
 /// the empty path is the vault itself.
 pub trait Fs: Send + Sync {
@@ -72,6 +75,11 @@ pub trait Fs: Send + Sync {
     fn remove(&self, path: &str) -> Result<()>;
     /// Starts reporting changes made to the vault by anyone, until dropped.
     fn watch(&self, handler: ChangeHandler) -> Result<()>;
+    /// Calls `handler` once when the connection to the vault is lost, with why, or
+    /// at once if it already has been. A vault on this machine is never lost.
+    fn on_disconnect(&self, handler: DisconnectHandler) {
+        drop(handler);
+    }
 }
 
 /// Checks that a path stays inside the vault: no absolute paths, no `.` or `..`,
