@@ -738,7 +738,7 @@ fn shown_dir(dir: &str) -> &str {
     if dir.is_empty() { "the vault" } else { dir }
 }
 
-fn button(id: &'static str, label: &'static str, background: theme::Slot) -> gpui::Stateful<gpui::Div> {
+pub(super) fn button(id: &'static str, label: &'static str, background: theme::Slot) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px(px(14.))

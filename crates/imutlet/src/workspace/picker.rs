@@ -12,7 +12,7 @@ use super::files::{FileAction, Overlay, file_name};
 use super::tabs::OpenIn;
 use super::{
     BookmarkNote, CloseTab, DeleteNote, OpenGraph, OpenSettings, OpenVault, ShowLocalGraph, ShowBookmarks, ToggleReadingView, FindInNote, InsertTemplate, OpenDailyNote, OpenNextDailyNote, OpenPreviousDailyNote, ReplaceInNote, SearchVault, ShowBacklinks, ShowOutgoingLinks, ShowOutline, ShowTags, ToggleRightSidebar, GoBack, GoForward, NewNote, NewTab, NextTab, PreviousTab, QuickSwitcher, RenameNote,
-    ExtractSelection, MoveNote, OpenRemote, RevealActiveFile, Save, SplitDown, SplitRight, Workspace, join, parent,
+    ExtractSelection, MoveNote, OpenRemote, Reconnect, RevealActiveFile, Save, SplitDown, SplitRight, Workspace, join, parent,
 };
 use crate::editor::{FoldAll, InsertLink, MoveLineDown, MoveLineUp, Redo, ToggleBold, ToggleCheckbox, ToggleCode, ToggleComment, ToggleHighlight, ToggleItalic, ToggleFold, ToggleStrikethrough, Undo, UnfoldAll};
 use crate::theme::{self, color};
@@ -80,6 +80,7 @@ pub(super) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Open settings", Box::new(OpenSettings)),
         ("Open another vault", Box::new(OpenVault)),
         ("Open remote vault (ssh)", Box::new(OpenRemote)),
+        ("Reconnect to the vault", Box::new(Reconnect)),
         ("Open graph view", Box::new(OpenGraph)),
         ("Show local graph", Box::new(ShowLocalGraph)),
         ("Show bookmarks", Box::new(ShowBookmarks)),

@@ -35,6 +35,7 @@ mod links;
 mod panels;
 mod picker;
 mod preview;
+mod reconnect;
 mod remote;
 mod resize;
 mod search;
@@ -85,6 +86,7 @@ actions!(
         OpenSettings,
         OpenVault,
         OpenRemote,
+        Reconnect,
         OpenGraph,
         ShowLocalGraph,
         MoveNote,
@@ -131,6 +133,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+#[derive(Clone)]
 pub enum Location {
     Local(PathBuf),
     Ssh(SshTarget, SshOptions),
@@ -427,6 +430,15 @@ pub struct Workspace {
     /// A menu or dialog over the window.
     overlay: Option<Overlay>,
     label: String,
+    /// Where the vault is, to connect to it again.
+    location: Location,
+    /// Counts the connections made, so that the news of one that is gone is not
+    /// taken for the current one.
+    connection: u64,
+    /// Opens the vault and then passes its changes and its loss on.
+    connection_task: Option<Task<()>>,
+    /// The connection to the vault was lost.
+    lost: Option<reconnect::Lost>,
     fs: Option<Arc<dyn Fs>>,
     status: Option<String>,
     /// Folder listings by path, for the folders shown.
@@ -524,33 +536,16 @@ impl Workspace {
         });
 
         let label = location.label();
-        let (changes_tx, mut changes) = mpsc::unbounded::<Vec<String>>();
-        let connect = cx.background_executor().spawn(async move {
-            let fs = location.connect()?;
-            let handler = Box::new(move |paths| {
-                let _ = changes_tx.unbounded_send(paths);
-            });
-            let watching = fs.watch(handler).err();
-            Ok::<_, Error>((fs, watching))
-        });
-        let connected = cx.spawn(async move |this, cx| {
-            let result = connect.await;
-            let connected = this.update(cx, |this, cx| this.connected(result, initial, cx)).unwrap_or(false);
-            if !connected {
-                return;
-            }
-            while let Some(paths) = changes.next().await {
-                if this.update(cx, |this, cx| this.on_changed(paths, cx)).is_err() {
-                    break;
-                }
-            }
-        });
 
         let mut workspace = Self {
             focus_handle,
             refocus: false,
             overlay: None,
             label,
+            location,
+            connection: 0,
+            connection_task: None,
+            lost: None,
             fs: None,
             status: Some("Opening...".into()),
             listings: HashMap::new(),
@@ -584,12 +579,58 @@ impl Workspace {
             vault,
             graph: None,
             local_graph: None,
-            _tasks: vec![connected],
+            _tasks: Vec::new(),
             _subscriptions: vec![search_subscription],
         };
         let tab = workspace.make_tab(window, cx);
         workspace.panes.push(Pane { tabs: vec![tab], active: 0 });
+        workspace.connect(initial, window, cx);
         workspace
+    }
+
+    /// Connects to the vault in the background, then passes on its changes until
+    /// the connection is lost.
+    fn connect(&mut self, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        enum News {
+            Changed(Vec<String>),
+            Lost(String),
+        }
+        self.connection += 1;
+        let connection = self.connection;
+        let location = self.location.clone();
+        let (changes_tx, changes) = mpsc::unbounded::<Vec<String>>();
+        let (lost_tx, lost) = mpsc::unbounded::<String>();
+        let connect = cx.background_executor().spawn(async move {
+            let fs = location.connect()?;
+            let handler = Box::new(move |paths| {
+                let _ = changes_tx.unbounded_send(paths);
+            });
+            let watching = fs.watch(handler).err();
+            fs.on_disconnect(Box::new(move |reason| {
+                let _ = lost_tx.unbounded_send(reason);
+            }));
+            Ok::<_, Error>((fs, watching))
+        });
+        self.connection_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = connect.await;
+            let connected = this.update(cx, |this, cx| this.connected(result, initial, cx)).unwrap_or(false);
+            if !connected {
+                return;
+            }
+            let mut news = futures::stream::select(changes.map(News::Changed), lost.map(News::Lost));
+            while let Some(news) = news.next().await {
+                let done = match news {
+                    News::Changed(paths) => this.update(cx, |this, cx| this.on_changed(paths, cx)).is_err(),
+                    News::Lost(reason) => {
+                        this.update_in(cx, |this, window, cx| this.lose(connection, reason, window, cx)).ok();
+                        true
+                    }
+                };
+                if done {
+                    break;
+                }
+            }
+        }));
     }
 
     fn connected(
@@ -600,12 +641,20 @@ impl Workspace {
     ) -> bool {
         let (fs, watching) = match result {
             Ok(connected) => connected,
+            Err(error) if self.lost.is_some() => {
+                self.failed_to_reconnect(error.to_string(), cx);
+                return false;
+            }
             Err(error) => {
                 self.status = Some(format!("Could not open {}: {error}", self.label));
                 cx.notify();
                 return false;
             }
         };
+        if self.lost.is_some() {
+            self.reconnected(fs, watching, cx);
+            return true;
+        }
         self.label = fs.location();
         self.fs = Some(fs);
         // Another window may have changed the settings since this one read them.
@@ -1020,6 +1069,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &OpenVault, window, cx| this.open_vaults(window, cx)))
             .on_action(cx.listener(|this, _: &OpenRemote, window, cx| this.open_remote(window, cx)))
+            .on_action(cx.listener(|this, _: &Reconnect, window, cx| this.reconnect(window, cx)))
             .on_action(cx.listener(|this, _: &OpenGraph, _, cx| this.open_graph(cx)))
             .on_action(cx.listener(|this, _: &ShowLocalGraph, _, cx| this.show_panel(Panel::Graph, cx)))
             .on_action(cx.listener(|this, _: &MoveNote, window, cx| this.open_folders(window, cx)))
@@ -1063,5 +1113,6 @@ impl Render for Workspace {
             .children(self.render_preview(cx))
             .children(self.render_graph(cx))
             .children(self.render_overlay(cx))
+            .children(self.render_lost(cx))
     }
 }
